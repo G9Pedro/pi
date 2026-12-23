@@ -1,0 +1,144 @@
+// Catalog entries for chat models, and what a request to one costs.
+namespace pi.ai
+
+/// How hard a model should think, from not at all to everything it has.
+@derive(std.Json, Eq, Ord, Hash, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum ThinkingLevel { Off, Minimal, Low, Medium, High, XHigh, Max }
+
+const THINKING_LEVELS: [ThinkingLevel; 7] = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+
+/// The level as settings, sessions and the command line spell it.
+pub fn ThinkingLevel.word(level: ThinkingLevel) -> str {
+    match level {
+        .Off => "off",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Max => "max",
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Modality { Text, Image, Audio, Video, Pdf }
+
+/// Dollars per million tokens.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Rates {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cache_read: f64 = 0.0,
+    pub cache_write: f64 = 0.0,
+}
+
+/// Rates for requests whose input is longer than `input_tokens_above`.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct RateTier {
+    pub input_tokens_above: u64,
+    @std.Json(flatten: true)
+    pub rates: Rates,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ModelCost {
+    @std.Json(flatten: true)
+    pub rates: Rates,
+    @std.Json(omit_empty: true)
+    pub image_output: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub tiers: Vec<RateTier> = [],
+}
+
+/// A chat model a provider lists.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Model {
+    pub id: str,
+    pub name: str,
+    pub api: str,
+    pub provider: str,
+    pub base_url: str,
+    pub reasoning: bool = false,
+    /// The provider's word for each level. A null marks a level the model lacks.
+    @std.Json(omit_empty: true)
+    pub thinking_level_map: Map<str, Option<str>> = Map.new(),
+    pub input: Vec<Modality> = [],
+    pub cost: ModelCost,
+    pub context_window: u64,
+    pub max_tokens: u64,
+    @std.Json(omit_empty: true)
+    pub headers: Map<str, str> = Map.new(),
+    /// Lower sorts first among similar matches.
+    @std.Json(omit_empty: true)
+    pub rank: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    pub label: Option<str> = .None,
+    /// Sampling fields sent with every request.
+    @std.Json(omit_empty: true)
+    pub sampling_params: Option<std.json.Value> = .None,
+    /// The same by thinking level, ahead of `sampling_params`.
+    @std.Json(omit_empty: true)
+    pub sampling_params_by_thinking_level: Map<str, std.json.Value> = Map.new(),
+    /// Settings only the model's own API adapter reads.
+    @std.Json(omit_empty: true)
+    pub compat: Option<std.json.Value> = .None,
+}
+
+/// What `usage` costs at a model's catalog prices.
+pub fn ModelCost.price(cost: ModelCost, usage: Usage) -> CostBreakdown {
+    let rates = cost.rates_for(usage.input + usage.cache_read + usage.cache_write)
+    let long_write = usage.cache_write_1h ?? 0
+    let short_write = usage.cache_write.saturating_sub(long_write)
+    // Without the provider's split, all output counts as image tokens, so an image is never underpriced.
+    let image_tokens = if cost.image_output is .Some(_) { std.num.min(usage.output, usage.image_output ?? usage.output) } else { 0 }
+    let input = rates.input / 1000000.0 * usage.input.to_f64()
+    let output = (rates.output * (usage.output - image_tokens).to_f64() + (cost.image_output ?? 0.0) * image_tokens.to_f64()) / 1000000.0
+    let cache_read = rates.cache_read / 1000000.0 * usage.cache_read.to_f64()
+    // Anthropic charges twice the input rate for writes it keeps for an hour.
+    let cache_write = (rates.cache_write * short_write.to_f64() + rates.input * 2.0 * long_write.to_f64()) / 1000000.0
+    CostBreakdown {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+        total_from_provider: .Some(false),
+    }
+}
+
+/// The rates of the highest tier that `input_tokens` is past.
+priv fn ModelCost.rates_for(cost: ModelCost, input_tokens: u64) -> Rates {
+    let best: Option<RateTier> = .None
+    for tier in cost.tiers {
+        let higher = if best is .Some(b) { tier.input_tokens_above > b.input_tokens_above } else { true }
+        if input_tokens > tier.input_tokens_above && higher { best = .Some(tier) }
+    }
+    if best is .Some(tier) { tier.rates } else { cost.rates }
+}
+
+/// Whether the model can think at `level`. The two top levels exist only where the catalog lists them.
+pub fn Model.supports_thinking(m: Model, level: ThinkingLevel) -> bool {
+    if !m.reasoning { return level is .Off }
+    match m.thinking_level_map.get_view(level.word()) {
+        .Some(word) => word.is_some(),
+        .None => !(level is .XHigh | .Max),
+    }
+}
+
+/// The supported level closest to `level`, looking up before looking down.
+pub fn Model.clamp_thinking(m: Model, level: ThinkingLevel) -> ThinkingLevel {
+    for l in THINKING_LEVELS {
+        if l >= level && m.supports_thinking(l) { return l }
+    }
+    let below: ThinkingLevel = .Off
+    for l in THINKING_LEVELS {
+        if l < level && m.supports_thinking(l) { below = l }
+    }
+    below
+}

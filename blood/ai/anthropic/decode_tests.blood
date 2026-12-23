@@ -1,0 +1,171 @@
+// Mirrors packages/ai/test/anthropic-sse-parsing.test.ts.
+namespace pi.ai.anthropic
+
+const START: str = r#"{"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":12,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+const OPEN_TEXT: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+const HELLO: str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#
+const CLOSE: str = r#"{"type":"content_block_stop","index":0}"#
+const END: str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#
+const STOP: str = r#"{"type":"message_stop"}"#
+
+priv fn haiku() -> pi.ai.Model {
+    pi.ai.Model {
+        id: "claude-haiku-4-5",
+        name: "Claude Haiku 4.5",
+        api: "anthropic-messages",
+        provider: "anthropic",
+        base_url: "https://api.anthropic.com",
+        cost: pi.ai.ModelCost { rates: pi.ai.Rates { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 } },
+        context_window: 200000,
+        max_tokens: 64000,
+    }
+}
+
+/// The frames as bytes, each named after its own `type`.
+priv fn wire(frames: Vec<str>) -> str {
+    let out = ""
+    for data in frames {
+        let rest = data[9..data.len()]
+        let name = rest[0..rest.find("\"") ?? 0]
+        out.push("event: $name\ndata: $data\n\n")
+    }
+    out
+}
+
+priv fn reply_to(move model: pi.ai.Model, body: str) -> pi.ai.AssistantMessage fails { pi.ai.ProviderError } {
+    let d = Decoder.new(move model, 1)
+    d.push(body) { _, _ => {} }?
+    d.finish(2) { _, _ => {} }?
+    d.into_message()
+}
+
+priv fn problem(body: str) -> str {
+    try {
+        let _ = reply_to(haiku(), body)?
+        ""
+    } catch {
+        pi.ai.ProviderError { message, .. } => message
+    }
+}
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 0.0000000001 }
+
+test "reads a minimal reply and reports each change" {
+    let body = wire([START, OPEN_TEXT, HELLO, CLOSE, END, STOP])
+    for size in [1u64, 7, body.len()] {
+        let d = Decoder.new(haiku(), 1)
+        let events: Vec<pi.ai.StreamEvent> = []
+        let at: u64 = 0
+        while at < body.len() {
+            let end = std.num.min(at + size, body.len())
+            d.push(std.bytes.of_str(body)[at..end]) { ev, _ => events.push(ev.clone()) }?
+            at = end
+        }
+        d.finish(2) { ev, _ => events.push(ev.clone()) }?
+        assert events == [.TextStart(0), .TextDelta { index: 0, delta: "Hello" }, .TextEnd(0)]
+        let message = d.into_message()
+        assert message.stop_reason == .Stop
+        assert message.response_id == .Some("msg_test")
+        assert message.content == [.Text(pi.ai.TextBlock { text: "Hello" })]
+        assert message.usage.total_tokens == 17
+    }
+}
+
+test "uses the total OpenRouter reports" {
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":5,"cost":0.004,"is_byok":false,"cost_details":{"upstream_inference_cost":0.003}}}"#
+    let model = haiku()
+    model.provider = "openrouter-work"
+    model.base_url = "https://openrouter.ai/api"
+    let cost = reply_to(move model, wire([START, OPEN_TEXT, HELLO, CLOSE, end, STOP]))?.usage.cost
+    assert cost.total == 0.004
+    assert cost.total_from_provider == .Some(true)
+    assert !close_to(cost.input + cost.output + cost.cache_read + cost.cache_write, cost.total)
+}
+
+test "prices a reply from an allowed fallback model at that model's rates" {
+    let start = r#"{"type":"message_start","message":{"id":"m","model":"fallback-model","usage":{"input_tokens":100,"output_tokens":0}}}"#
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":100,"output_tokens":20}}"#
+    let model = haiku()
+    model.compat = .Some(std.json.Value.parse(r#"{"allowedFallbackModels":[{"provider":"anthropic","model":"fallback-model","cost":{"input":3,"output":5,"cacheRead":0,"cacheWrite":0}}]}"#)?)
+    let message = reply_to(move model, wire([start, OPEN_TEXT, CLOSE, end, STOP]))?
+    assert message.model == "claude-haiku-4-5"
+    assert message.response_model == .Some("fallback-model")
+    assert close_to(message.usage.cost.input, 0.0003)
+    assert close_to(message.usage.cost.output, 0.0001)
+}
+
+test "refuses a model fallback after output has begun" {
+    let fallback = r#"{"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"a"},"to":{"model":"b"}}}"#
+    assert problem(wire([START, OPEN_TEXT, CLOSE, fallback])).contains("unsupported mid-output model fallback")
+}
+
+test "keeps the serving model's input transformations" {
+    let start = r#"{"type":"message_start","message":{"id":"m","input_transformations":[{"type":"thinking_dropped","path":"messages.1.content.0","reason":"prefix_binding_mismatch"}]}}"#
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"input_transformations":[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"model_binding_mismatch"}]}"#
+    let message = reply_to(haiku(), wire([start, OPEN_TEXT, CLOSE, end, STOP]))?
+    assert std.json.encode(message.diagnostics) == r#"[{"type":"anthropic_input_transformations","timestamp":2,"details":{"transformations":[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"model_binding_mismatch"}]}}]"#
+}
+
+test "repairs malformed frames and malformed tool arguments" {
+    let open = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_test","name":"edit","input":{}}}"#
+    let delta = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"A\H\",\"text\":\"col1	col2\"}"}}"#
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#
+    let message = reply_to(haiku(), wire([START, open, delta, CLOSE, end, STOP]))?
+    assert message.stop_reason == .ToolUse
+    assert message.error_message.is_none()
+    let .ToolCall(call) = message.content[0] else { fail pi.ai.ProviderError { message: "no tool call" } }
+    assert call.arguments.encode() == r#"{"path":"A\\H","text":"col1\tcol2"}"#
+}
+
+test "keeps the content blocks start with" {
+    let body = wire([
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Initial text"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" plus delta"}}"#,
+        CLOSE,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"Initial thinking","signature":"initial signature"}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":" plus delta"}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":" plus delta"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        END,
+        STOP,
+    ])
+    assert reply_to(haiku(), body)?.content == [
+        .Text(pi.ai.TextBlock { text: "Initial text plus delta" }),
+        .Thinking(pi.ai.ThinkingBlock {
+            thinking: "Initial thinking plus delta",
+            thinking_signature: .Some("initial signature plus delta"),
+        }),
+    ]
+}
+
+test "says why a reply was refused" {
+    let refusal = r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"Blocked."}}}"#
+    let silent = r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#
+    let sensitive = r#"{"type":"message_delta","delta":{"stop_reason":"sensitive"}}"#
+    let unknown = r#"{"type":"message_delta","delta":{"stop_reason":"bored"}}"#
+    assert problem(wire([START, refusal, STOP])) == "Blocked."
+    assert problem(wire([START, silent, STOP])) == "The model refused to complete the request"
+    assert problem(wire([START, sensitive, STOP])) == "Provider stopped with: sensitive"
+    assert problem(wire([START, unknown, STOP])) == "Unhandled stop reason: bored"
+}
+
+test "reports a stream that ends early or cannot be read" {
+    assert problem(wire([START, OPEN_TEXT, HELLO])) == "Anthropic stream ended before message_stop"
+    assert problem(wire([START, STOP])) == "Anthropic stream ended without a stop reason"
+    assert problem("event: error\ndata: overloaded\n\n") == "overloaded"
+    assert problem("event: message_start\ndata: nope\n\n").starts_with("Could not parse Anthropic SSE event message_start: ")
+}
+
+test "leaves usage alone when the last event has none" {
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#
+    let usage = reply_to(haiku(), wire([START, OPEN_TEXT, HELLO, CLOSE, end, STOP]))?.usage
+    assert usage.input == 12
+    assert usage.total_tokens == 12
+}
+
+test "ignores events it does not know" {
+    let body = wire([START, OPEN_TEXT, HELLO, CLOSE, END, STOP])
+    body.push("event: done\ndata: [DONE]\n\nevent: proxy.stats\ndata: not json\n\n")
+    assert reply_to(haiku(), body)?.content == [.Text(pi.ai.TextBlock { text: "Hello" })]
+}

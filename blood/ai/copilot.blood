@@ -1,0 +1,31 @@
+// What GitHub Copilot wants to know about a request, whichever API it goes through.
+namespace pi.ai
+
+/// Headers that tell Copilot who caused the request and whether it holds images.
+pub fn copilot_headers(messages: [Message]) -> Vec<(str, str)> {
+    let by_user = messages.is_empty() || messages[messages.len() - 1] is .User(_)
+    let out: Vec<(str, str)> = [
+        ("X-Initiator", if by_user { "user" } else { "agent" }),
+        ("Openai-Intent", "conversation-edits"),
+    ]
+    if messages.any({ m => m.shows_images() }) { out.push(("Copilot-Vision-Request", "true")) }
+    out
+}
+
+priv fn Message.shows_images(m: Message) -> bool {
+    match m {
+        .User(u) => match u.content {
+            .Parts(parts) => has_image(parts),
+            .Text(_) => false,
+        },
+        .ToolResult(r) => has_image(r.content),
+        _ => false,
+    }
+}
+
+priv fn has_image(parts: [Part]) -> bool {
+    for part in parts {
+        if part is .Image(_) { return true }
+    }
+    false
+}

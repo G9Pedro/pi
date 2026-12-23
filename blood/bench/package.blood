@@ -1,0 +1,6 @@
+/// Programs that do one job of Pi's, each paired with a script that does it through the TypeScript
+/// packages. Both print the same checksum.
+Package {
+    name: "pi.bench"
+    deps: [Dep { name: "pi.ai", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

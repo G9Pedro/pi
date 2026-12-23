@@ -1,0 +1,52 @@
+// Mirrors packages/ai/test/streaming-json.test.ts for the values partial text shows.
+namespace pi.ai
+
+priv fn shown(text: str) -> str {
+    if parse_partial(text) is .Some(v) { v.encode() } else { "-" }
+}
+
+test "shows what is certain in unfinished text" {
+    assert shown("") == "-"
+    assert shown("  ") == "-"
+    assert shown("{") == "{}"
+    assert shown("{\"pa") == "{}"
+    assert shown("{\"path\"") == "{}"
+    assert shown("{\"path\":") == "{}"
+    assert shown("{\"path\":\"src/ma") == "{\"path\":\"src/ma\"}"
+    assert shown("{\"a\":[1,2,{\"b\":tr") == "{\"a\":[1,2,{\"b\":true}]}"
+    assert shown("{\"n\":-1.5e") == "{\"n\":-1.5}"
+    assert shown("{\"n\":1.") == "{}"
+}
+
+test "holds an unfinished escape back" {
+    assert shown("[\"a\\") == "[\"a\"]"
+    assert shown("[\"a\\u00") == "[\"a\"]"
+    assert shown("[\"a\\u00e9") == "[\"aé\"]"
+    assert shown("[\"a\\n") == "[\"a\\n\"]"
+}
+
+test "forgives what models get wrong" {
+    assert shown("{\"a\" 1 \"b\":2}") == "{\"a\":1,\"b\":2}"
+    assert shown("[\"C:\\dir\"]") == "[\"C:\\\\dir\"]"
+    assert shown("{\"a\":oops,\"b\":2}") == "{\"b\":2}"
+    assert shown("{\"a\":1} trailing") == "{\"a\":1}"
+}
+
+test "every prefix of a document reads, and the whole of it reads exactly" {
+    let text = "{\"path\":\"a\\u00e9\\\"b\",\"edits\":[{\"old\":\"x\\ny\",\"n\":-12.5e3},[],null,true],\"z\":{}}"
+    for n in 0..text.len() { let _ = parse_partial(std.bytes.of_str(text)[..n]) }
+    assert shown(text) == std.json.Value.parse(text)?.encode()
+}
+
+test "finished arguments are strict, and explain themselves" {
+    let good = Arguments.parse("{\"a\":\"line\nbreak \\d\"}")
+    assert good.error.is_none()
+    assert good.value.encode() == "{\"a\":\"line\\nbreak \\\\d\"}"
+    assert Arguments.parse(" ").value.encode() == "{}"
+    let list = Arguments.parse("[1]")
+    assert list.value.encode() == "{}"
+    assert list.error == .Some("Tool arguments must be a JSON object\n\nReceived arguments:\n[1]")
+    let cut = Arguments.parse("{\"a\":")
+    assert cut.value.encode() == "{}"
+    assert cut.error.is_some()
+}

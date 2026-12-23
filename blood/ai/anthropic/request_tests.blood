@@ -1,0 +1,147 @@
+// Mirrors the payload tests of packages/ai/test/anthropic-*.test.ts.
+namespace pi.ai.anthropic
+
+const LOOKUP: str = r#"{"name":"lookup","description":"Look up","parameters":{"type":"object","properties":{"value":{"type":"string"},"optional":{"type":"number"}},"required":["value"]}}"#
+const ECHO: str = r#"{"name":"echo","description":"Echo","parameters":{"type":"object","title":"kept out","properties":{}}}"#
+
+priv fn claude(compat: str) -> pi.ai.Model fails { std.json.Bad } {
+    let model = pi.ai.testing.model("anthropic-messages", "anthropic")
+    model.reasoning = true
+    model.compat = .Some(std.json.Value.parse(compat)?)
+    model
+}
+
+/// The request for these messages, given as the JSON of a list.
+priv fn ask(model: pi.ai.Model, messages: str, options: Options) -> Prepared fails { pi.ai.ProviderError, std.json.Bad } {
+    let compat = Compat.of(model)?
+    let transcript = pi.ai.Transcript { messages: std.json.decode(messages)? }.resolve(compat.supports_mid_convo_system_messages)
+    prepare(model, transcript, options, compat, .None, true, 1)?
+}
+
+/// One field of the request, as JSON. Empty when it isn't there.
+priv fn Prepared.field(p: Prepared, name: str) -> str fails { std.json.Bad } {
+    let body = std.json.Value.parse(p.body)?
+    if body.get_view(name) is .Some(v) { v.encode() } else { "" }
+}
+
+/// A reply by the test model, with the fields of `extra` added.
+priv fn reply(content: str, extra: str) -> str {
+    let usage = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
+    let origin = r#""role":"assistant","api":"anthropic-messages","provider":"anthropic","model":"test-model","stopReason":"stop","timestamp":1"#
+    "{$origin,\"usage\":$usage,\"content\":$content$extra}"
+}
+
+priv fn thinking_at(level: pi.ai.ThinkingLevel, compat: str) -> str fails { pi.ai.ProviderError, std.json.Bad } {
+    let model = claude(compat)?
+    let transcript = pi.ai.Transcript { messages: std.json.decode(r#"[{"role":"user","content":"Hello","timestamp":1}]"#)? }
+    let options = Options.from_request(pi.ai.RequestOptions { reasoning: level }, model, transcript)?
+    let p = prepare(model, transcript, options, Compat.of(model)?, .None, true, 1)?
+    "${p.field("thinking")?} ${p.field("output_config")?}"
+}
+
+test "thinking follows the level and the model" {
+    assert thinking_at(.Off, "{}")? == r#"{"type":"disabled"} "#
+    assert thinking_at(.Low, "{}")? == r#"{"type":"enabled","budget_tokens":2048,"display":"summarized"} "#
+    let adaptive = r#"{"forceAdaptiveThinking":true}"#
+    assert thinking_at(.Off, adaptive)? == r#"{"type":"disabled"} "#
+    assert thinking_at(.Medium, adaptive)? == r#"{"type":"adaptive","display":"summarized"} {"effort":"medium"}"#
+    assert thinking_at(.XHigh, adaptive)? == r#"{"type":"adaptive","display":"summarized"} {"effort":"high"}"#
+}
+
+test "a model that can't stop thinking isn't told to" {
+    let model = claude("{}")?
+    model.thinking_level_map.insert("off", .None)
+    let p = ask(model, r#"[{"role":"user","content":"Hello","timestamp":1}]"#, Options { thinking: .Off })?
+    assert p.field("thinking")? == ""
+}
+
+test "a model with managed effort gets a marker before each reply" {
+    let model = claude(r#"{"forceAdaptiveThinking":true,"supportsMidConvoEffort":true}"#)?
+    let first = ask(model, r#"[{"role":"user","content":"one","timestamp":1}]"#, Options { thinking: .On { effort: .Some("low") } })?
+    let one = r#"{"role":"user","content":[{"type":"text","text":"one"}]}"#
+    let low = r#"{"role":"system","content":[],"output_config":{"effort":"low"}}"#
+    assert first.field("messages")? == "[$one,$low]"
+    assert first.effort == .Some("low")
+    let said = reply(r#"[{"type":"text","text":"answer"}]"#, r#","providerThinkingLevel":"low""#)
+    let talk = "[{\"role\":\"user\",\"content\":\"one\",\"timestamp\":1},$said,{\"role\":\"user\",\"content\":\"two\",\"timestamp\":2}]"
+    let second = ask(model, talk, Options { thinking: .On { effort: .Some("high") }, base: pi.ai.RequestOptions { temperature: .Some(0.5) } })?
+    let rest = r#"{"role":"assistant","content":[{"type":"text","text":"answer"}]},{"role":"user","content":[{"type":"text","text":"two"}]},{"role":"system","content":[],"output_config":{"effort":"high"}}"#
+    assert second.field("messages")? == "[$one,$low,$rest]"
+    // The request's own effort never changes, because it is part of the cached prefix.
+    assert second.field("output_config")? == r#"{"effort":"low"}"#
+    assert second.field("temperature")? == ""
+    assert second.field("thinking")?
+        == r#"{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#
+    assert second.betas == ["mid-conversation-output-config-2026-07-01", "thinking-binding-controls-2026-08-01"]
+}
+
+test "results of one turn share a message, and images of failures come after them" {
+    let calls = reply(r#"[{"type":"toolCall","id":"a|1","name":"lookup","arguments":{"value":"x"}},{"type":"toolCall","id":"b","name":"lookup","arguments":{}}]"#, "")
+    let failed = r#"{"role":"toolResult","toolCallId":"a|1","toolName":"lookup","content":[{"type":"text","text":"broke"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"isError":true,"timestamp":2}"#
+    let fine = r#"{"role":"toolResult","toolCallId":"b","toolName":"lookup","content":[{"type":"image","data":"BBBB","mimeType":"image/png"}],"isError":false,"timestamp":3}"#
+    let model = claude("{}")?
+    model.input = [.Text, .Image]
+    // Another model wrote the call, so its id is made to fit Anthropic's rules.
+    let earlier = calls.replace("test-model", "older-model")
+    let sent = ask(model, "[$earlier,$failed,$fine]", Options {})?.field("messages")?
+    assert sent.contains(r#"{"type":"tool_use","id":"a_1","name":"lookup","input":{"value":"x"}}"#)
+    let results = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"a_1","content":"broke\n(image attached after the tool results)","is_error":true},{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"(see attached image)"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BBBB"}}],"is_error":false},{"type":"text","text":"Images from the error result of tool call a_1 (lookup):"}"#
+    assert sent.contains(results)
+    assert sent.ends_with(r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]"#)
+}
+
+test "reasoning goes back signed, redacted or as text" {
+    let said = reply(r#"[{"type":"thinking","thinking":"a","thinkingSignature":"sig"},{"type":"thinking","thinking":"[Reasoning redacted]","thinkingSignature":"blob","redacted":true},{"type":"thinking","thinking":"b"},{"type":"text","text":"  "}]"#, "")
+    let blocks = r#"{"type":"thinking","thinking":"a","signature":"sig"},{"type":"redacted_thinking","data":"blob"}"#
+    let plain = ask(claude("{}")?, "[$said]", Options {})?.field("messages")?
+    assert plain == "[{\"role\":\"assistant\",\"content\":[$blocks,{\"type\":\"text\",\"text\":\"b\"}]}]"
+    let unsigned = ask(claude(r#"{"allowEmptySignature":true}"#)?, "[$said]", Options {})?.field("messages")?
+    assert unsigned == "[{\"role\":\"assistant\",\"content\":[$blocks,{\"type\":\"thinking\",\"thinking\":\"b\",\"signature\":\"\"}]}]"
+}
+
+test "tools carry only what Anthropic accepts at the root" {
+    let system = "{\"role\":\"system\",\"content\":\"Be brief\",\"toolsAdded\":[$ECHO],\"timestamp\":0}"
+    let p = ask(claude("{}")?, "[$system]", Options { tool_choice: .Some(.Tool { name: "echo" }) })?
+    assert p.field("system")? == r#"[{"type":"text","text":"Be brief"}]"#
+    assert p.field("tools")?
+        == r#"[{"name":"echo","description":"Echo","eager_input_streaming":true,"input_schema":{"type":"object","properties":{},"required":[]}}]"#
+    assert p.field("tool_choice")? == r#"{"type":"tool","name":"echo"}"#
+    assert p.betas.is_empty()
+    let older = ask(claude(r#"{"supportsEagerToolInputStreaming":false}"#)?, "[$system]", Options {})?
+    assert older.betas == ["fine-grained-tool-streaming-2025-05-14"]
+}
+
+test "tool changes go where they happened when the API takes them" {
+    let system = "{\"role\":\"system\",\"content\":\"\",\"toolsAdded\":[$ECHO],\"timestamp\":0}"
+    let change = "{\"role\":\"system\",\"content\":\"\",\"toolsAdded\":[$LOOKUP],\"toolsRemoved\":[{\"name\":\"echo\"}],\"timestamp\":2}"
+    let model = claude(r#"{"supportsMidConvoSystemMessages":true,"supportsMidConvoToolChanges":true,"supportsEagerToolInputStreaming":false}"#)?
+    let p = ask(model, "[$system,{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1},$change]", Options {})?
+    let tools = std.json.Value.parse(p.field("tools")?)?
+    assert tools.len() == 2
+    assert p.field("tools")?.contains(r#""name":"__pi_deferred_placeholder__""#)
+    assert p.field("messages")?.contains(r#"{"type":"tool_removal","tool":{"type":"tool_reference","name":"echo"}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"lookup""#)
+    assert p.betas == ["fine-grained-tool-streaming-2025-05-14", "inline-tools-2026-09-15"]
+}
+
+test "the last block of the prompt is cached, and long only where it can be" {
+    let model = claude("{}")?
+    let transcript = pi.ai.Transcript { messages: std.json.decode("[{\"role\":\"system\",\"content\":\"S\",\"toolsAdded\":[$ECHO],\"timestamp\":0},{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}]")? }
+    let long = prepare(model, transcript, Options {}, Compat {}, .Long, true, 1)?
+    let mark = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#
+    assert long.field("system")? == "[{\"type\":\"text\",\"text\":\"S\",$mark}]"
+    assert long.field("messages")? == "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",$mark}]}]"
+    assert long.field("tools")?.contains(mark)
+    let short = prepare(model, transcript, Options {}, Compat { supports_long_cache_retention: false, supports_cache_control_on_tools: false }, .Long, true, 1)?
+    assert short.field("system")? == r#"[{"type":"text","text":"S","cache_control":{"type":"ephemeral"}}]"#
+    assert !short.field("tools")?.contains("cache_control")
+}
+
+test "a configured beta header replaces the automatic one" {
+    let model = claude(r#"{"supportsMidConvoEffort":true}"#)?
+    model.headers.insert("Anthropic-Beta", "a, b,a,")
+    let hello = r#"[{"role":"user","content":"Hello","timestamp":1}]"#
+    assert ask(model, hello, Options {})?.betas == ["a", "b"]
+    let options = Options {}
+    options.base.headers.insert("anthropic-beta", .None)
+    assert ask(model, hello, options)?.betas.is_empty()
+}

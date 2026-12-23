@@ -1,0 +1,25 @@
+namespace pi.ai
+
+/// Whether `wire` reads as a `T` and writes back byte for byte.
+priv fn round_trips<T: std.Json>(wire: str) -> bool fails { std.json.Bad } {
+    let value: T = std.json.decode(wire)?
+    std.json.encode(value) == wire
+}
+
+test "messages read and write Pi's session format" {
+    assert round_trips<Message>("{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":5}")?
+    assert round_trips<Message>("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"data\":\"aGk=\",\"mimeType\":\"image/png\"}],\"timestamp\":5}")?
+    assert round_trips<Message>("{\"role\":\"toolResult\",\"toolCallId\":\"t1\",\"toolName\":\"read\",\"content\":[],\"details\":{\"n\":1},\"isError\":false,\"timestamp\":5}")?
+    assert round_trips<Message>("{\"role\":\"system\",\"content\":\"p\",\"sections\":{\"a\":\"x\",\"b\":null},\"timestamp\":5}")?
+    assert round_trips<Block>("{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"fs\"}")?
+}
+
+test "an assistant message keeps every field a provider sets" {
+    let wire = "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"thinkingSignature\":\"s\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"m\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,\"totalTokens\":3,\"cost\":{\"input\":0.5,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.5,\"totalFromProvider\":false}},\"stopReason\":\"toolUse\",\"timestamp\":5}"
+    let got: Message = std.json.decode(wire)?
+    let .Assistant(a) = got else { fail NotFound {} }
+    assert a.stop_reason is .ToolUse
+    assert a.usage.cache_write_1h == .Some(0)
+    let again: Message = std.json.decode(std.json.encode(got))?
+    assert again == got
+}

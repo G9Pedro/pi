@@ -1,0 +1,22 @@
+// Reads tool-call arguments: leniently while they stream, and once in full when the call ends.
+namespace pi.ai
+
+/// Finished arguments, and why they could not be read when `error` is set.
+pub struct Arguments {
+    pub value: std.json.Value,
+    pub error: Option<str> = .None,
+}
+
+/// Reads the complete argument text of a finished call. Text that is not a JSON object gives an
+/// empty object and an error that quotes it, so the model can be told what it sent.
+pub fn Arguments.parse(text: str) -> Arguments {
+    if text.trim().is_empty() { return Arguments { value: std.json.object().finish() } }
+    let problem = try {
+        let value = decode_repaired<std.json.Value>(text)?
+        if value.is_object() { return Arguments { value } }
+        "Tool arguments must be a JSON object"
+    } catch {
+        e => e.format_in(text)
+    }
+    Arguments { value: std.json.object().finish(), error: .Some("$problem\n\nReceived arguments:\n$text") }
+}

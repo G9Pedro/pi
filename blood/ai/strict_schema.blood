@@ -1,0 +1,175 @@
+// Tightens tool schemas to the subset providers accept when they force a model to follow one.
+namespace pi.ai
+
+/// Why a schema has no strict form.
+@derive(Eq, Show)
+pub struct NotStrict { pub reason: str }
+
+/// Whether the tool asks for strict arguments but can do without.
+pub fn Tool.prefers_strict(t: Tool) -> bool { t.constrained_sampling is .Some(.JsonSchema { strict: .Prefer }) }
+
+/// The parameters to send when the model must follow them exactly, or `.None` to send them as they
+/// are. Fails when the tool insists and the provider can't. `refuses` names the keywords this
+/// provider rejects on top of the usual ones.
+pub fn Tool.strict_parameters(
+    t: Tool,
+    supported: bool,
+    refuses: (str, std.json.Value) -> bool,
+) -> Option<std.json.Value> fails { ProviderError } {
+    let .Some(.JsonSchema { strict }) = t.constrained_sampling else { return .None }
+    let reason = if supported {
+        try { return .Some(strict_schema(t.parameters, refuses)?) } catch { NotStrict { reason } => reason }
+    } else {
+        "strict tools are unsupported"
+    }
+    if strict is .Prefer { return .None }
+    fail ProviderError { message: "Tool \"${t.name}\" requires JSON-schema constrained sampling, but $reason." }
+}
+
+/// `schema` with every object closed and every property required. Optional properties accept null
+/// instead.
+pub fn strict_schema(schema: std.json.Value, refuses: (str, std.json.Value) -> bool) -> std.json.Value fails { NotStrict } {
+    if !schema.is_object() { fail NotStrict { reason: "root schema must have type object" } }
+    let out = tighten(schema, refuses)?
+    if !is_type(schema, "object") { fail NotStrict { reason: "root schema must have type object" } }
+    out
+}
+
+priv fn tighten(schema: std.json.Value, refuses: (str, std.json.Value) -> bool) -> std.json.Value fails { NotStrict } {
+    let .Object { keys, values } = schema else { fail NotStrict { reason: "boolean schemas are unsupported" } }
+    for i in 0..keys.len() {
+        if is_unsupported(keys[i]) { fail NotStrict { reason: "${keys[i]} schemas are unsupported" } }
+        if refuses(keys[i], values[i]) { fail NotStrict { reason: "${keys[i]}: ${values[i].encode()} is unsupported" } }
+    }
+    // A bare enum counts as typed, a bare const does not.
+    if !(has(schema, "type") || has(schema, "anyOf") || has(schema, "enum")) {
+        fail NotStrict { reason: "schemas without a type are unsupported" }
+    }
+    let closed = is_type(schema, "object")
+    if has(schema, "properties") && !closed { fail NotStrict { reason: "properties require type object" } }
+    let required: Vec<str> = if closed { required_names(schema)? } else { [] }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value = values[i]
+        match keys[i] {
+            "anyOf" => out.push("anyOf", tighten_variants(value, refuses)?),
+            "items" => {
+                if value.is_array() { fail NotStrict { reason: "tuple schemas are unsupported" } }
+                out.push("items", tighten(value, refuses)?)
+            }
+            "properties" => out.push("properties", tighten_properties(value, required, refuses)?),
+            "required" | "additionalProperties" if closed => {}
+            _ => out.push(keys[i], value),
+        }
+    }
+    if closed {
+        out.push("required", names_of(schema))
+        out.push("additionalProperties", .Bool(false))
+    }
+    out.finish()
+}
+
+priv fn is_unsupported(keyword: str) -> bool {
+    match keyword {
+        "$$ref" | "$$defs" | "definitions" => true,
+        "allOf" | "oneOf" | "not" | "if" | "then" | "else" => true,
+        "patternProperties" | "propertyNames" | "unevaluatedProperties" => true,
+        "dependentSchemas" | "dependencies" | "contains" | "prefixItems" => true,
+        _ => false,
+    }
+}
+
+priv fn tighten_variants(variants: std.json.Value, refuses: (str, std.json.Value) -> bool) -> std.json.Value fails { NotStrict } {
+    let .List { items } = variants else { fail NotStrict { reason: "anyOf must contain at least one schema" } }
+    if items.len() == 0 { fail NotStrict { reason: "anyOf must contain at least one schema" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if is_structured(items[i]) { fail NotStrict { reason: "object and array unions are unsupported" } }
+        out.push(tighten(items[i], refuses)?)
+    }
+    .List(out.items)
+}
+
+priv fn tighten_properties(
+    properties: std.json.Value,
+    required: Vec<str>,
+    refuses: (str, std.json.Value) -> bool,
+) -> std.json.Value fails { NotStrict } {
+    let .Object { keys, values } = properties else { fail NotStrict { reason: "object properties must be a schema map" } }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let property = tighten(values[i], refuses)?
+        out.push(keys[i], if required.contains(keys[i]) || allows_null(values[i]) { property } else { or_null(property) })
+    }
+    out.finish()
+}
+
+priv fn or_null(move schema: std.json.Value) -> std.json.Value {
+    let null = std.json.object()
+    null.push("type", .Str("null"))
+    let variants: Vec<std.json.Value> = [schema, null.finish()]
+    let out = std.json.object()
+    out.push("anyOf", .List(variants.items))
+    out.finish()
+}
+
+/// The names an object schema requires, once its own keywords are known to be usable.
+priv fn required_names(schema: std.json.Value) -> Vec<str> fails { NotStrict } {
+    if schema.get_view("additionalProperties") is .Some(extra) && !(extra is .Bool(false)) {
+        fail NotStrict { reason: "schema-valued or true additionalProperties is unsupported" }
+    }
+    let names: Vec<str> = []
+    let .Some(required) = schema.get_view("required") else { return names }
+    let .List { items } = required else { fail NotStrict { reason: "object required must be a string array" } }
+    for i in 0..items.len() {
+        let .Str(name) = items[i] else { fail NotStrict { reason: "object required must be a string array" } }
+        let known = if schema.get_view("properties") is .Some(p) { has(p, name) } else { false }
+        if !known { fail NotStrict { reason: "required contains an unknown property" } }
+        names.push(name.clone())
+    }
+    names
+}
+
+priv fn names_of(schema: std.json.Value) -> std.json.Value {
+    let names: Vec<std.json.Value> = []
+    if schema.get_view("properties") is .Some(properties) && properties is .Object { keys, .. } {
+        for i in 0..keys.len() { names.push(.Str(keys[i].clone())) }
+    }
+    .List(names.items)
+}
+
+priv fn has(schema: std.json.Value, key: str) -> bool { schema.get_view(key).is_some() }
+
+/// Whether `type` is exactly `name`.
+priv fn is_type(schema: std.json.Value, name: str) -> bool {
+    if schema.get_view("type") is .Some(t) && t is .Str(word) { word == name } else { false }
+}
+
+/// Whether `type` is `name` or a list with it.
+priv fn admits_type(schema: std.json.Value, name: str) -> bool {
+    is_type(schema, name) || (if schema.get_view("type") is .Some(t) { lists(t, .Str(name.clone())) } else { false })
+}
+
+priv fn lists(list: std.json.Value, wanted: std.json.Value) -> bool {
+    let .List { items } = list else { return false }
+    for i in 0..items.len() {
+        if items[i] == wanted { return true }
+    }
+    false
+}
+
+priv fn is_structured(schema: std.json.Value) -> bool {
+    admits_type(schema, "object") || admits_type(schema, "array") || has(schema, "properties") || has(schema, "items")
+}
+
+priv fn allows_null(schema: std.json.Value) -> bool {
+    if admits_type(schema, "null") { return true }
+    if schema.get_view("const") is .Some(only) && only.is_null() { return true }
+    if schema.get_view("enum") is .Some(options) && lists(options, .Null) { return true }
+    let .Some(any) = schema.get_view("anyOf") else { return false }
+    let .List { items } = any else { return false }
+    for i in 0..items.len() {
+        if allows_null(items[i]) { return true }
+    }
+    false
+}

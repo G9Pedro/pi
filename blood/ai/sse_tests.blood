@@ -1,0 +1,57 @@
+// Mirrors packages/ai/test/sse.test.ts.
+namespace pi.ai
+
+priv fn decode_all(bytes: [u8], chunk_size: u64) -> Vec<str> {
+    let d = SseDecoder.new()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + chunk_size, bytes.len())
+        d.push(bytes[at..end]) { ev => out.push(show_event(ev)) }
+        at = end
+    }
+    d.finish() { ev => out.push(show_event(ev)) }
+    out
+}
+
+priv fn show_event(ev: SseEvent) -> str {
+    let name = std.text.from_utf8_lossy(ev.name)
+    let data = std.text.from_utf8_lossy(ev.data)
+    let raw = std.text.from_utf8_lossy(ev.raw)
+    "$name|$data|$raw"
+}
+
+test "gives the same events for every chunking and line ending" {
+    let lines: Vec<str> = [": keepalive", "event: delta", "data: {\"a\":", "data:  \"é\"}", "", "data: tail"]
+    for sep in ["\n", "\r\n", "\r"] {
+        let text = std.text.join(lines, sep)
+        for size in 1..=text.len() {
+            let got = decode_all(text, size)
+            assert got.len() == 2
+            assert got[0] == "delta|{\"a\":\n \"é\"}|: keepalive\nevent: delta\ndata: {\"a\":\ndata:  \"é\"}"
+            assert got[1] == "|tail|data: tail"
+        }
+    }
+}
+
+test "does not end an event at a CRLF split across chunks" {
+    let d = SseDecoder.new()
+    let out: Vec<str> = []
+    d.push("data: a\r") { ev => out.push(show_event(ev)) }
+    assert out.is_empty()
+    d.push("\ndata: b\r\n\r\n") { ev => out.push(show_event(ev)) }
+    assert out.len() == 1
+    assert out[0] == "|a\nb|data: a\ndata: b"
+}
+
+test "does not carry an empty event name into the next event" {
+    let got = decode_all("event:\n\ndata: x\n\n", 64)
+    assert got.len() == 1
+    assert got[0] == "|x|data: x"
+}
+
+test "drops comment lines of events without data" {
+    let got = decode_all(": ping\n\ndata: x\n\n", 64)
+    assert got.len() == 1
+    assert got[0] == "|x|data: x"
+}

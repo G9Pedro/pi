@@ -1,0 +1,24 @@
+// Picks the adapter that speaks a model's API.
+namespace pi.ai
+
+/// Asks `model` for the next reply and reports it as it arrives.
+///
+/// A request that fails or is cancelled still returns a reply, with what had arrived and the reason
+/// in `error_message`. Only failures of `on_event` itself are passed on.
+pub fn stream(
+    model: Model,
+    transcript: Transcript,
+    options: RequestOptions,
+    on_event: (StreamEvent, Draft) -> () fails E,
+) -> AssistantMessage
+    needs { http.Client, WireHooks, SessionFacts, std.sys.Clock, std.sys.Env, std.sys.Random, Pause }
+    fails E {
+    match model.api {
+        "anthropic-messages" => anthropic.stream_simple(model, transcript, options, on_event)?,
+        other => {
+            let draft = Draft.reply_from(model, now_ms())
+            draft.message.give_up(.Error, "No API provider registered for api: $other")
+            draft.message
+        }
+    }
+}

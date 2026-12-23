@@ -1,0 +1,6 @@
+/// `pi.ai`: the unified LLM API. Decoders and request builders are pure. Adapters reach the network
+/// only through the `http.Client` service, which tests replace with `http.Client.Stub`.
+Package {
+    name: "pi.ai",
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }],
+}

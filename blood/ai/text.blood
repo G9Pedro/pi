@@ -1,0 +1,68 @@
+// The plain text of messages, as prompts and updates spell it.
+namespace pi.ai
+
+/// The text of the content, one line per text part. Images are left out.
+pub fn Content.text(c: Content) -> str {
+    match c {
+        .Text(text) => text.clone(),
+        .Parts(parts) => text_of(parts),
+    }
+}
+
+/// The text of `parts`, one line per text part.
+pub fn text_of(parts: [Part]) -> str {
+    let texts: Vec<str> = []
+    for part in parts {
+        if part is .Text(block) { texts.push(block.text.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
+
+/// What the model said, without its reasoning and tool calls.
+pub fn AssistantMessage.text(m: AssistantMessage) -> str {
+    let texts: Vec<str> = []
+    for block in m.content {
+        if block is .Text(text) { texts.push(text.text.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
+
+/// The whole prompt: the content followed by its sections.
+pub fn SystemMessage.text(m: SystemMessage) -> str {
+    let paragraphs: Vec<str> = []
+    add_paragraph(mut paragraphs, m.content.text())
+    m.sections.for_each() { _, text =>
+        if text is .Some(t) { add_paragraph(mut paragraphs, t.clone()) }
+    }
+    std.text.join(paragraphs, "\n\n")
+}
+
+/// A later system message, for APIs that accept one in the middle of a conversation. Changed
+/// sections are named, so the model can relate them to the prompt it started with.
+pub fn SystemMessage.update_text(m: SystemMessage) -> str {
+    let paragraphs: Vec<str> = []
+    add_paragraph(mut paragraphs, m.content.text())
+    m.sections.for_each() { name, text =>
+        paragraphs.push(match text {
+            .Some(t) => "Updated system prompt section \"$name\":\n\n$t",
+            .None => "Removed system prompt section \"$name\".",
+        })
+    }
+    std.text.join(paragraphs, "\n\n")
+}
+
+priv fn add_paragraph(mut paragraphs: Vec<str>, move text: str) {
+    if !text.is_empty() { paragraphs.push(text) }
+}
+
+/// The length JavaScript reports for `text`. Pi's limits and estimates are written in it.
+pub fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // A lead byte counts once, and a four-byte character is a surrogate pair.
+        if b & 0xc0 != 0x80 { units += 1 }
+        if b >= 0xf0 { units += 1 }
+    }
+    units
+}

@@ -1,0 +1,138 @@
+// What a caller may ask of a request, whichever provider serves it.
+namespace pi.ai
+
+/// How long the provider should keep the prompt cached.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum CacheRetention { None, Short, Long }
+
+/// How to carry the stream, for providers with more than one way.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "kebab-case")
+pub enum Transport { Sse, Websocket, WebsocketCached, Auto }
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum ToolUse { Auto, None }
+
+/// How long a deferred request may take.
+@derive(Eq, Copy)
+pub enum DeferredWindow { Any, FifteenMinutes, OneHour, OneDay }
+
+/// Token budgets for models that take one instead of an effort. Higher levels use `high`.
+@derive(std.Json, Eq, Copy)
+pub struct ThinkingBudgets {
+    pub minimal: u64 = 1024,
+    pub low: u64 = 2048,
+    pub medium: u64 = 8192,
+    pub high: u64 = 16384,
+}
+
+/// Request settings every adapter understands. Adapters add their own on top.
+pub struct RequestOptions {
+    pub api_key: Option<str> = .None,
+    /// Headers by name. A null removes one Pi would send.
+    pub headers: Map<str, Option<str>> = Map.new(),
+    /// Environment variables for this request, ahead of the process's own.
+    pub env: Map<str, str> = Map.new(),
+    pub identity: ClientIdentity = ClientIdentity {},
+    /// How long to wait for the response to start.
+    pub timeout_ms: Option<u64> = .None,
+    pub retry: RetryPolicy = RetryPolicy {},
+    pub temperature: Option<f64> = .None,
+    /// Extra sampling fields, sent as they are. They win over the model's.
+    pub sampling: Option<std.json.Value> = .None,
+    pub max_tokens: Option<u64> = .None,
+    pub transport: Transport = .Auto,
+    /// Defaults to `PI_CACHE_RETENTION`, then to `.Short`.
+    pub cache_retention: Option<CacheRetention> = .None,
+    /// Lets providers route the requests of one conversation to the same cache.
+    pub session_id: Option<str> = .None,
+    /// Neither uses nor records what the provider keeps between requests. For replays such as cache
+    /// warming, which must not disturb the real conversation.
+    pub standalone: bool = false,
+    pub websocket_connect_timeout_ms: Option<u64> = .None,
+    /// Facts about the caller some providers accept, such as `user_id`.
+    pub metadata: Option<std.json.Value> = .None,
+    pub tool_use: Option<ToolUse> = .None,
+    pub reasoning: ThinkingLevel = .Off,
+    pub thinking_budgets: ThinkingBudgets = ThinkingBudgets {},
+    /// Asks the provider to answer later, for less money.
+    pub deferred: Option<DeferredWindow> = .None,
+}
+
+// Room kept free in the context window, in tokens. Providers can count the input up to 12% higher
+// than another provider does, so 15% stays free while that leaves a useful amount of output.
+const MARGIN: u64 = 4096;
+const FULL_MARGIN_OUTPUT: u64 = 32768;
+/// Always left for the answer when reasoning shares the output limit.
+pub const MIN_ANSWER_TOKENS: u64 = 1024;
+
+/// The output limit to send: the caller's or the model's, cut to what fits after `messages`.
+pub fn Model.output_room(m: Model, messages: [Message], wanted: u64) -> u64 {
+    if m.context_window == 0 { return std.num.max(1, wanted) }
+    let input = estimate_context(messages).tokens
+    let margin = std.num.max(MARGIN, (input * 15 + 99) / 100)
+    let room = m.context_window.saturating_sub(input + margin)
+    if room < FULL_MARGIN_OUTPUT {
+        room = std.num.min(FULL_MARGIN_OUTPUT, m.context_window.saturating_sub(input + MARGIN))
+    }
+    std.num.min(wanted, std.num.max(1, room))
+}
+
+/// An output limit and the part of it reasoning may use.
+@derive(Eq, Copy)
+pub struct ThinkingRoom { pub max_tokens: u64, pub budget: u64 }
+
+pub fn ThinkingBudgets.for_level(b: ThinkingBudgets, level: ThinkingLevel) -> u64 {
+    match level {
+        .Off => 0,
+        .Minimal => b.minimal,
+        .Low => b.low,
+        .Medium => b.medium,
+        .High | .XHigh | .Max => b.high,
+    }
+}
+
+/// Adds a reasoning budget to the caller's limit, within the model's own. Without a caller's limit the
+/// model's applies, and reasoning has to fit inside it.
+pub fn ThinkingBudgets.room(b: ThinkingBudgets, level: ThinkingLevel, asked: Option<u64>, model_max: u64) -> ThinkingRoom {
+    let budget = b.for_level(level)
+    let max_tokens = if asked is .Some(n) { std.num.min(n + budget, model_max) } else { model_max }
+    if max_tokens <= budget { budget = cap_budget(budget, max_tokens) }
+    ThinkingRoom { max_tokens, budget }
+}
+
+/// Cuts `budget` so that an answer still fits below `ceiling`.
+pub fn cap_budget(budget: u64, ceiling: u64) -> u64 {
+    std.num.min(budget, ceiling.saturating_sub(MIN_ANSWER_TOKENS))
+}
+
+/// The sampling fields to send: the model's, then those for the thinking level, then the caller's.
+pub fn Model.sampling_for(m: Model, options: RequestOptions) -> Option<std.json.Value> {
+    let level = m.clamp_thinking(options.reasoning)
+    let merged: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    if m.sampling_params is .Some(fields) { add_fields(mut merged, fields) }
+    if m.sampling_params_by_thinking_level.get_view(level.word()) is .Some(fields) { add_fields(mut merged, fields) }
+    if options.sampling is .Some(fields) { add_fields(mut merged, fields) }
+    if merged.is_empty() { return .None }
+    let out = std.json.object()
+    merged.for_each() { name, value => out.push(name, value) }
+    .Some(out.finish())
+}
+
+priv fn add_fields(mut into: std.OrderedMap<str, std.json.Value>, fields: std.json.Value) {
+    let .Object { keys, values } = fields else { return }
+    for i in 0..keys.len() { into.insert(keys[i].clone(), values[i].clone()) }
+}
+
+/// A variable from the request's own environment, then from the process's. Empty counts as unset.
+pub fn RequestOptions.env_var(o: RequestOptions, name: str) -> Option<str> needs { std.sys.Env } {
+    if o.env.lookup(name) is .Some(v) && !v.is_empty() { return .Some(v) }
+    std.sys.Env.var_non_empty(name)
+}
+
+pub fn RequestOptions.retention(o: RequestOptions) -> CacheRetention needs { std.sys.Env } {
+    if o.cache_retention is .Some(r) { return r }
+    if o.env_var("PI_CACHE_RETENTION") is .Some(v) && v == "long" { .Long } else { .Short }
+}

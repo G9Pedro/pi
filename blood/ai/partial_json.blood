@@ -1,0 +1,181 @@
+// Reads JSON that is still arriving, showing as much of it as is certain.
+namespace pi.ai
+
+/// The longest unfinished number or literal worth showing.
+const MAX_PENDING_SCALAR: u64 = 64
+
+/// What an open object expects next. A list always expects a value.
+@derive(Copy, Eq)
+priv enum Expect { Key, Colon, Value, Comma }
+
+/// A container that has not closed.
+priv struct Frame {
+    is_list: bool,
+    /// Whether its parent has a place for it.
+    placed: bool,
+    keys: Vec<str> = [],
+    values: Vec<std.json.Value> = [],
+    key: str = "",
+    expect: Expect = .Key,
+}
+
+/// The value of an unfinished JSON text, or nothing before a value has started.
+///
+/// An open string shows what has arrived, and an open container its finished members. Missing
+/// commas and colons are forgiven, words that mean nothing are dropped, and text after the value
+/// is ignored.
+pub fn parse_partial(text: [u8]) -> Option<std.json.Value> {
+    let r = Reader { text }
+    while r.at < text.len() && !(r.open.is_empty() && r.root.is_some()) { r.step() }
+    while !r.open.is_empty() { r.close() }
+    std.mem.take(mut r.root)
+}
+
+priv struct Reader {
+    text: [u8],
+    at: u64 = 0,
+    open: Vec<Frame> = [],
+    root: Option<std.json.Value> = .None,
+}
+
+priv fn Reader.step(mut r: Reader) {
+    let c = r.text[r.at]
+    if c == '"' {
+        r.string()
+    } else if c == '{' || c == '[' {
+        r.at += 1
+        let placed = r.takes_value()
+        r.open.push(Frame { is_list: c == '[', placed })
+    } else if c == '}' || c == ']' {
+        r.at += 1
+        r.close()
+    } else if c == ':' || c == ',' {
+        r.at += 1
+        r.punctuate(c)
+    } else if std.json.is_ws(c) {
+        r.at += 1
+    } else {
+        r.scalar()
+    }
+}
+
+priv fn Reader.punctuate(mut r: Reader, c: u8) {
+    let n = r.open.len()
+    if n == 0 { return }
+    if c == ',' {
+        r.open[n - 1].expect = .Key
+    } else if r.open[n - 1].expect is .Colon {
+        r.open[n - 1].expect = .Value
+    }
+}
+
+/// Whether a value may start here.
+priv fn Reader.takes_value(r: Reader) -> bool {
+    let n = r.open.len()
+    if n == 0 { return r.root.is_none() }
+    r.open[n - 1].is_list || r.open[n - 1].expect is .Value | .Colon
+}
+
+priv fn Reader.place(mut r: Reader, move value: std.json.Value) {
+    let n = r.open.len()
+    if n == 0 {
+        r.root = .Some(move value)
+        return
+    }
+    if !r.open[n - 1].is_list { r.open[n - 1].keys.push(std.mem.take(mut r.open[n - 1].key)) }
+    r.open[n - 1].values.push(move value)
+    r.open[n - 1].expect = .Comma
+}
+
+priv fn Reader.close(mut r: Reader) {
+    let frame = r.open.pop() catch { NotFound {} => return }
+    let placed = frame.placed
+    let value: std.json.Value = if frame.is_list {
+        .List { items: frame.values.items }
+    } else {
+        .Object { keys: frame.keys.items, values: frame.values.items }
+    }
+    if placed { r.place(move value) }
+}
+
+/// Reads a string that may stop short. An unfinished escape is held back, and one that is not an
+/// escape stays as written.
+priv fn Reader.string(mut r: Reader) {
+    let n = r.open.len()
+    let is_key = n > 0 && !r.open[n - 1].is_list && r.open[n - 1].expect is .Key | .Comma
+    let out = std.bytes.Bytes.new()
+    let at = r.at + 1
+    let closed = false
+    while at < r.text.len() {
+        let stop = std.json.stop_at(r.text, at)
+        out.push_bytes(r.text[at..stop])
+        at = stop
+        if at == r.text.len() { break }
+        let c = r.text[at]
+        if c == '"' {
+            at += 1
+            closed = true
+            break
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            at += 1
+        } else if std.json.decode_escape_at(r.text, at, .Replace) is .Some(e) {
+            out.push_str(std.text.from_scalar(e.cp))
+            at = e.next
+        } else if escape_is_open(r.text[at..]) {
+            at = r.text.len()
+        } else {
+            out.push_byte(c)
+            at += 1
+        }
+    }
+    r.at = at
+    let value = std.text.from_utf8_lossy(out)
+    if !is_key {
+        if r.takes_value() { r.place(.Str(value)) }
+    } else if closed {
+        r.open[n - 1].key = value
+        r.open[n - 1].expect = .Colon
+    }
+}
+
+/// Whether `rest`, which starts with a backslash, could still become an escape.
+priv fn escape_is_open(rest: [u8]) -> bool {
+    if rest.len() == 1 { return true }
+    if rest[1] != 'u' || rest.len() >= 6 { return false }
+    for c in rest[2..] {
+        if !std.text.is_ascii_hexdigit(c) { return false }
+    }
+    true
+}
+
+/// Reads a number or literal up to the next delimiter. At the end of the text it may be unfinished.
+priv fn Reader.scalar(mut r: Reader) {
+    let from = r.at
+    while r.at < r.text.len() && !is_delimiter(r.text[r.at]) { r.at += 1 }
+    let token: [u8] = r.text[from..r.at]
+    if !r.takes_value() { return }
+    let whole = (try std.json.Value.parse_bytes(token)).ok()
+    let value = if whole.is_some() || r.at < r.text.len() { move whole } else { pending_scalar(token) }
+    if move value is .Some(v) { r.place(move v) } else if !r.open.is_empty() && r.at < r.text.len() {
+        r.open[r.open.len() - 1].expect = .Comma
+    }
+}
+
+/// The value an unfinished literal or number already shows.
+priv fn pending_scalar(token: [u8]) -> Option<std.json.Value> {
+    if token.len() > MAX_PENDING_SCALAR { return .None }
+    if std.bytes.starts_with("true", token) { return .Some(.Bool(true)) }
+    if std.bytes.starts_with("false", token) { return .Some(.Bool(false)) }
+    if std.bytes.starts_with("null", token) { return .Some(.Null) }
+    // An exponent without digits is ignored: `1.5e-` shows 1.5.
+    let end = token.len()
+    if token[end - 1] == '+' || token[end - 1] == '-' { end -= 1 }
+    if end < 2 || !(token[end - 1] == 'e' || token[end - 1] == 'E') { return .None }
+    (try std.json.Value.parse_bytes(token[..end - 1])).ok()
+}
+
+priv fn is_delimiter(c: u8) -> bool {
+    std.json.is_ws(c) || c == ',' || c == ':' || c == '{' || c == '}' || c == '[' || c == ']' || c == '"'
+}

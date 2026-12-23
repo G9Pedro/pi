@@ -1,0 +1,43 @@
+// What a service that speaks the Messages API really supports.
+namespace pi.ai.anthropic
+
+@derive(std.Json, Eq)
+pub struct FallbackModel { pub model: str }
+
+/// The `compat` settings of an `anthropic-messages` model. The defaults are Anthropic's own API.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Compat {
+    pub supports_eager_tool_input_streaming: bool = true,
+    pub supports_long_cache_retention: bool = true,
+    pub supports_cache_control_on_tools: bool = true,
+    pub supports_temperature: bool = true,
+    /// Accepts reasoning back with an empty signature.
+    pub allow_empty_signature: bool = false,
+    pub supports_strict_tools: bool = false,
+    pub supports_mid_convo_system_messages: bool = false,
+    pub supports_mid_convo_tool_changes: bool = false,
+    /// Takes the effort per message instead of per request.
+    pub supports_mid_convo_effort: bool = false,
+    /// Takes an effort instead of a token budget.
+    pub force_adaptive_thinking: bool = false,
+    pub allowed_fallback_models: Vec<FallbackModel> = [],
+    /// Defaults to OpenRouter only.
+    pub send_session_affinity_headers: Option<bool> = .None,
+    pub session_affinity_format: Option<str> = .None,
+}
+
+pub fn Compat.of(model: pi.ai.Model) -> Compat fails { pi.ai.ProviderError } {
+    let .Some(settings) = model.compat else { return Compat {} }
+    std.json.decode(settings.encode()) catch {
+        std.json.Bad { .. } => fail pi.ai.ProviderError { message: "Invalid compat settings for model ${model.id}" }
+    }
+}
+
+/// The header that keeps a session on one server, if this service has one.
+pub fn Compat.affinity_header(c: Compat, model: pi.ai.Model) -> Option<str> {
+    let routed = model.is_openrouter()
+    if !(c.send_session_affinity_headers ?? routed) { return .None }
+    let format = c.session_affinity_format.clone() ?? (if routed { "openrouter" } else { "" })
+    .Some(if format == "openrouter" { "x-session-id" } else { "x-session-affinity" })
+}

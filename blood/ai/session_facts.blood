@@ -1,0 +1,45 @@
+// What providers have taught us about a session, so that later requests avoid a known refusal.
+namespace pi.ai
+
+const MAX_SESSIONS: u64 = 10_000
+
+/// Remembers which sessions must do without strict tools. Tools rarely change between turns, so
+/// trying again would repeat the refusal, and switching back would miss the prompt cache.
+pub shareable service SessionFacts default SessionFacts.InMemory {
+    fn strict_tools_refused(session: str) -> bool;
+    fn refuse_strict_tools(session: str);
+    /// Drops what is known about a session that ended.
+    fn forget(session: str);
+}
+
+/// Why Claude refused a request, when its strict tools were the reason. Bedrock runs the same checks.
+pub fn strict_tools_problem(message: str) -> Option<str> {
+    if message.contains("The compiled grammar is too large")
+        || message.contains("Too many strict tools (")
+        || message.contains("Schemas contains too many parameters with union types (") {
+        return .Some("strict_tool_limits_exceeded")
+    }
+    if message.contains("is not supported, because it is not a JSON Schema keyword") {
+        return .Some("strict_tool_schema_unsupported")
+    }
+    .None
+}
+
+/// Keeps the latest 10,000 sessions.
+pub layer SessionFacts.InMemory: SessionFacts {
+    let refused: std.sync.Shared<std.sync.Mutex<std.OrderedMap<str, bool>>> = std.sync.Shared.new_mutex(std.OrderedMap.new())
+
+    fn strict_tools_refused(session: str) -> bool { refused.with_mutex() { mut all => all.contains(session) } }
+
+    fn refuse_strict_tools(session: str) {
+        refused.with_mutex() { mut all =>
+            all.insert(session.clone(), true)
+            if all.len() > MAX_SESSIONS {
+                let oldest = all.key_at(0) catch { NotFound {} => return }
+                let _ = all.remove(oldest)
+            }
+        }
+    }
+
+    fn forget(session: str) { refused.with_mutex() { mut all => { let _ = all.remove(session) } } }
+}

@@ -1,0 +1,171 @@
+// Makes a transcript safe to send to a model that may not be the one that wrote it.
+namespace pi.ai
+
+const USER_IMAGE_OMITTED: str = "(image omitted: model does not support images)"
+const TOOL_IMAGE_OMITTED: str = "(tool image omitted: model does not support images)"
+const IMAGE_FOLLOWS: str = "(image attached after the tool results)"
+
+/// A call the transcript has not answered yet.
+priv struct Unanswered { id: str, name: str }
+
+priv struct Replay {
+    out: Vec<Message> = [],
+    unanswered: Vec<Unanswered> = [],
+    /// System messages that arrived between a call and its results. They go after the results.
+    held: Vec<Message> = [],
+    /// New ids by the ones the transcript has.
+    renamed: Map<str, str> = Map.new(),
+    now: u64,
+}
+
+/// Rewrites the messages for `model`:
+///
+/// - Images become a note when the model can't read them.
+/// - Reasoning and signatures of other models are dropped, because only their author accepts them.
+/// - Replies that failed or were aborted are dropped, because they may be half finished.
+/// - Calls without a result get an error result dated `now`, because providers insist on one.
+///
+/// `rename_id` gives the id to use for a call another model made.
+pub fn Transcript.replay_for(
+    move t: Transcript,
+    model: Model,
+    now: u64,
+    rename_id: (str, AssistantMessage) -> str,
+) -> Vec<Message> {
+    let sees_images = model.input.contains(.Image)
+    let r = Replay { now }
+    for m in move t.messages {
+        match move m {
+            .System(s) => {
+                if r.unanswered.is_empty() { r.out.push(.System(move s)) } else { r.held.push(.System(move s)) }
+            }
+            .User(u) => {
+                r.settle_calls()
+                if !sees_images { u.content.omit_images(USER_IMAGE_OMITTED) }
+                r.out.push(.User(move u))
+            }
+            .Assistant(a) => {
+                if !a.is_from(model) { r.adopt(mut a, rename_id) }
+                r.settle_calls()
+                if a.stop_reason is .Error | .Aborted { continue }
+                drop_empty_thinking(mut a.content)
+                for block in a.content {
+                    if block is .ToolCall(call) {
+                        r.unanswered.push(Unanswered { id: call.id.clone(), name: call.name.clone() })
+                    }
+                }
+                r.out.push(.Assistant(move a))
+            }
+            .ToolResult(result) => {
+                if r.renamed.lookup(result.tool_call_id) is .Some(id) { result.tool_call_id = id }
+                if !sees_images { result.content = with_images_replaced(result.content, TOOL_IMAGE_OMITTED) }
+                r.unanswered.retain() { call => call.id != result.tool_call_id }
+                r.out.push(.ToolResult(move result))
+            }
+        }
+    }
+    r.settle_calls()
+    r.out
+}
+
+/// Whether `model` wrote the message.
+pub fn AssistantMessage.is_from(a: AssistantMessage, model: Model) -> bool {
+    a.provider == model.provider && a.api == model.api && a.model == model.id
+}
+
+/// Strips what only the author of `a` understands, and renames its calls.
+priv fn Replay.adopt(mut r: Replay, mut a: AssistantMessage, rename_id: (str, AssistantMessage) -> str) {
+    let names: Vec<str> = []
+    for block in a.content {
+        if block is .ToolCall(call) { names.push(rename_id(call.id, a)) }
+    }
+    let kept: Vec<Block> = []
+    let calls: u64 = 0
+    for block in move std.mem.take(mut a.content) {
+        match move block {
+            .Thinking(_) => {}
+            .Text(text) => kept.push(.Text(TextBlock { text: text.text })),
+            .ToolCall(call) => {
+                call.thought_signature = .None
+                let id = names[calls].clone()
+                calls += 1
+                if id != call.id { r.renamed.insert(std.mem.replace(mut call.id, id.clone()), id) }
+                kept.push(.ToolCall(move call))
+            }
+        }
+    }
+    a.content = kept
+}
+
+/// Drops reasoning with nothing in it. A signature counts, since it may carry the reasoning encrypted.
+priv fn drop_empty_thinking(mut blocks: Vec<Block>) {
+    blocks.retain() { block =>
+        match block {
+            .Thinking(t) => (t.redacted ?? false) || !(t.thinking_signature ?? "").is_empty() || !t.thinking.trim().is_empty(),
+            _ => true,
+        }
+    }
+}
+
+/// Answers the calls that never got a result, then lets the held messages through.
+priv fn Replay.settle_calls(mut r: Replay) {
+    for call in move std.mem.take(mut r.unanswered) {
+        r.out.push(.ToolResult(ToolResultMessage {
+            tool_call_id: call.id,
+            tool_name: call.name,
+            content: [.Text(TextBlock { text: "No result provided" })],
+            is_error: true,
+            timestamp: r.now,
+        }))
+    }
+    for m in move std.mem.take(mut r.held) { r.out.push(move m) }
+}
+
+priv fn Content.omit_images(mut c: Content, note: str) {
+    c = match move c {
+        .Text(text) => .Text(text),
+        .Parts(parts) => .Parts(with_images_replaced(parts, note)),
+    }
+}
+
+/// `parts` with each run of images replaced by one `note`.
+priv fn with_images_replaced(parts: [Part], note: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let after_note = false
+    for part in parts {
+        match part {
+            .Image(_) => {
+                if !after_note { out.push(.Text(TextBlock { text: note.clone() })) }
+                after_note = true
+            }
+            .Text(block) => {
+                after_note = block.text == note
+                out.push(.Text(block.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// A failed tool result in two pieces, for APIs that only accept text in one. Send `content` as the
+/// result, then `caption` and `images` after all results of the turn.
+pub struct SplitErrorResult {
+    pub content: Vec<Part>,
+    pub caption: str,
+    pub images: Vec<ImageBlock>,
+}
+
+/// Takes the images out of a failed result. `.None` when there is nothing to split.
+pub fn ToolResultMessage.split_error(r: ToolResultMessage) -> Option<SplitErrorResult> {
+    if !r.is_error { return .None }
+    let images: Vec<ImageBlock> = []
+    for part in r.content {
+        if part is .Image(image) { images.push(image.clone()) }
+    }
+    if images.is_empty() { return .None }
+    .Some(SplitErrorResult {
+        content: with_images_replaced(r.content, IMAGE_FOLLOWS),
+        caption: "Images from the error result of tool call ${r.tool_call_id} (${r.tool_name}):",
+        images,
+    })
+}

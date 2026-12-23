@@ -1,0 +1,99 @@
+// Decodes server-sent events from a byte stream, in any chunking and with LF, CRLF or CR line ends.
+namespace pi.ai
+
+/// One server-sent event, borrowed from the decoder until the next one.
+pub struct SseEvent {
+    pub name: [u8],
+    pub data: [u8],
+    pub raw: [u8],
+}
+
+/// Incremental event decoder. Complete lines are read straight from the chunk; only a line split
+/// across chunks is copied, so a large event costs time linear in its size.
+pub struct SseDecoder {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv name: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv has_data: bool = false,
+    priv skip_lf: bool = false,
+}
+
+pub fn SseDecoder.new() -> SseDecoder { SseDecoder {} }
+
+/// Takes the next bytes and hands over every event they complete.
+pub fn SseDecoder.push(mut d: SseDecoder, chunk: [u8], on_event: SseEvent -> () fails E) fails E {
+    let at: u64 = 0
+    if d.skip_lf && chunk.len() > 0 {
+        d.skip_lf = false
+        if chunk[0] == 0x0a { at = 1 }
+    }
+    while at < chunk.len() {
+        let end = line_end(chunk, at)
+        if end == chunk.len() {
+            d.pending.push_bytes(chunk[at..])
+            return
+        }
+        let ended = if d.pending.is_empty() {
+            d.take_line(chunk[at..end])
+        } else {
+            d.pending.push_bytes(chunk[at..end])
+            let line = std.mem.take(mut d.pending)
+            let done = d.take_line(line)
+            line.clear()
+            d.pending = move line
+            done
+        }
+        if ended { d.flush(on_event)? }
+        at = end + 1
+        if chunk[end] == 0x0d {
+            if at == chunk.len() { d.skip_lf = true } else if chunk[at] == 0x0a { at += 1 }
+        }
+    }
+}
+
+/// Ends the stream and hands over a last event that no blank line closed.
+pub fn SseDecoder.finish(mut d: SseDecoder, on_event: SseEvent -> () fails E) fails E {
+    if !d.pending.is_empty() {
+        let line = std.mem.take(mut d.pending)
+        d.take_line(line)
+    }
+    d.skip_lf = false
+    d.flush(on_event)?
+}
+
+/// The index of the next CR or LF at or after `from`, or the length when there is none.
+priv fn line_end(chunk: [u8], from: u64) -> u64 {
+    let lf = std.bytes.find_byte(chunk, from, chunk.len(), 0x0a)
+    std.bytes.find_byte(chunk, from, lf, 0x0d)
+}
+
+/// Records one line. True when it is blank, which ends the event.
+priv fn SseDecoder.take_line(mut d: SseDecoder, line: [u8]) -> bool {
+    if line.len() == 0 { return true }
+    if !d.raw.is_empty() { d.raw.push_byte(0x0a) }
+    d.raw.push_bytes(line)
+    let colon = std.bytes.find_byte(line, 0, line.len(), 0x3a)
+    let from = if colon + 1 < line.len() && line[colon + 1] == 0x20 { colon + 2 } else { colon + 1 }
+    let value: [u8] = if from < line.len() { line[from..] } else { line[0..0] }
+    let field: [u8] = line[0..colon]
+    if std.bytes.eq(field, "data") {
+        if d.has_data { d.data.push_byte(0x0a) }
+        d.data.push_bytes(value)
+        d.has_data = true
+    } else if std.bytes.eq(field, "event") {
+        d.name.clear()
+        d.name.push_bytes(value)
+    }
+    false
+}
+
+priv fn SseDecoder.flush(mut d: SseDecoder, on_event: SseEvent -> () fails E) fails E {
+    if d.has_data || !d.name.is_empty() {
+        on_event(SseEvent { name: d.name.view_of(), data: d.data.view_of(), raw: d.raw.view_of() })?
+    }
+    d.name.clear()
+    d.data.clear()
+    d.raw.clear()
+    d.has_data = false
+}

@@ -1,0 +1,31 @@
+// Shapes that several providers' requests share.
+namespace pi.ai
+
+/// A request field that takes one string or a list.
+pub enum TextOr<T> {
+    Text { text: str },
+    Parts { parts: Vec<T> },
+}
+
+impl<T: std.Json> std.Json for TextOr<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.json.put_str(mut out, mut at, text),
+            .Parts(parts) => std.Json.to_json(parts, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TextOr<T> fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TextOr<T> fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            .Text(std.Json.from_json_at(bytes, mut at, depth)?)
+        } else {
+            .Parts(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> TextOr<T> fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "pi.ai.TextOr", found: .Missing }
+    }
+}

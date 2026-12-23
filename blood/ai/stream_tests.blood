@@ -1,0 +1,14 @@
+namespace pi.ai
+
+test "a model with an unknown API gets a reply that says so" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), WireHooks.Silent, SessionFacts.InMemory, std.sys.Env.Empty,
+        std.sys.Random.Fixed, std.sys.Clock.Test, testing.InstantPause,
+    } {
+        let model = testing.model("smoke-signals", "test")
+        let reply = stream(model, Transcript { messages: [] }, RequestOptions {}) { _, _ => {} }
+        assert reply.stop_reason is .Error
+        assert reply.error_message == .Some("No API provider registered for api: smoke-signals")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

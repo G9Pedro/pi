@@ -1,0 +1,603 @@
+// Builds requests to the Anthropic Messages API.
+namespace pi.ai.anthropic
+
+const MAX_ID: u64 = 64
+/// The smallest reasoning budget Anthropic accepts.
+const MIN_BUDGET: u64 = 1024
+
+// Betas a request may turn on.
+const FINE_GRAINED_TOOL_STREAMING: str = "fine-grained-tool-streaming-2025-05-14"
+const INTERLEAVED_THINKING: str = "interleaved-thinking-2025-05-14"
+const SERVER_SIDE_FALLBACK: str = "server-side-fallback-2026-07-01"
+const MID_CONVERSATION_OUTPUT_CONFIG: str = "mid-conversation-output-config-2026-07-01"
+const THINKING_BINDING_CONTROLS: str = "thinking-binding-controls-2026-08-01"
+const INLINE_TOOLS: str = "inline-tools-2026-09-15"
+
+/// How the model should think. `.Unset` leaves it to the provider.
+@derive(Eq)
+pub enum Thinking {
+    Unset,
+    Off,
+    /// With a budget for older models, and an effort such as `high` for the others.
+    On { budget: u64 = MIN_BUDGET, effort: Option<str> = .None },
+}
+
+/// Whether reasoning comes back as a summary or only as its signature.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Display { Summarized, Omitted }
+
+@derive(std.Json, Eq)
+@std.Json(tag: "type", rename_all: "lowercase")
+pub enum ToolChoice { Auto, Any, None, Tool { name: str } }
+
+/// A request with the settings only this API has.
+pub struct Options {
+    pub base: pi.ai.RequestOptions = pi.ai.RequestOptions {},
+    pub thinking: Thinking = .Unset,
+    pub display: Display = .Summarized,
+    /// Lets older models think between tool calls.
+    pub interleaved: bool = true,
+    pub tool_choice: Option<ToolChoice> = .None,
+}
+
+/// The settings that give `base.reasoning` on this model.
+pub fn Options.from_request(move base: pi.ai.RequestOptions, model: pi.ai.Model, transcript: pi.ai.Transcript) -> Options fails { pi.ai.ProviderError } {
+    let tool_choice: Option<ToolChoice> = match base.tool_use {
+        .Some(.Auto) => .Some(.Auto),
+        .Some(.None) => .Some(.None),
+        .None => .None,
+    }
+    let asked = base.max_tokens
+    let level = base.reasoning
+    base.max_tokens = .Some(model.output_room(transcript.messages, asked ?? model.max_tokens))
+    if level is .Off { return Options { base, thinking: .Off, tool_choice } }
+    if Compat.of(model)?.force_adaptive_thinking {
+        return Options { base, thinking: .On { effort: .Some(effort_for(model, level)) }, tool_choice }
+    }
+    let room = base.thinking_budgets.room(level, base.max_tokens, model.max_tokens)
+    let max_tokens = model.output_room(transcript.messages, room.max_tokens)
+    base.max_tokens = .Some(max_tokens)
+    Options { base, thinking: .On { budget: pi.ai.cap_budget(room.budget, max_tokens) }, tool_choice }
+}
+
+priv fn effort_for(model: pi.ai.Model, level: pi.ai.ThinkingLevel) -> str {
+    if model.thinking_level_map.get_view(level.word()) is .Some(word) && word is .Some(effort) { return effort.clone() }
+    match level {
+        .Minimal | .Low => "low",
+        .Medium => "medium",
+        _ => "high",
+    }
+}
+
+// The request as Anthropic reads it.
+
+@derive(std.Json, Eq)
+priv struct CacheControl {
+    @std.Json(rename: "type")
+    kind: str = "ephemeral",
+    @std.Json(omit_empty: true)
+    ttl: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ImageSource {
+    @std.Json(rename: "type")
+    kind: str = "base64",
+    media_type: str,
+    data: str,
+}
+
+@derive(std.Json)
+priv struct ToolDefinition {
+    name: str,
+    description: str,
+    @std.Json(omit_empty: true)
+    eager_input_streaming: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    strict: Option<bool> = .None,
+    input_schema: std.json.Value,
+    @std.Json(omit_empty: true)
+    defer_loading: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    cache_control: Option<CacheControl> = .None,
+}
+
+/// What a tool change refers to: a tool by name, or a new definition.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ChangedTool {
+    ToolReference { name: str },
+    ToolDefinition { definition: ToolDefinition },
+}
+
+/// What a tool result may hold.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ResultPiece {
+    Text { text: str },
+    Image { source: ImageSource },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Piece {
+    Text { text: str, @std.Json(omit_empty: true) cache_control: Option<CacheControl> = .None },
+    Image { source: ImageSource, @std.Json(omit_empty: true) cache_control: Option<CacheControl> = .None },
+    Thinking { thinking: str, signature: str },
+    RedactedThinking { data: str },
+    ToolUse { id: str, name: str, input: std.json.Value },
+    ToolResult {
+        tool_use_id: str,
+        content: pi.ai.TextOr<ResultPiece>,
+        is_error: bool,
+        @std.Json(omit_empty: true)
+        cache_control: Option<CacheControl> = .None,
+    },
+    ToolAddition { tool: ChangedTool, @std.Json(omit_empty: true) cache_control: Option<CacheControl> = .None },
+    ToolRemoval { tool: ChangedTool, @std.Json(omit_empty: true) cache_control: Option<CacheControl> = .None },
+}
+
+@derive(std.Json)
+priv struct OutputConfig { effort: str }
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+priv enum Role { User, Assistant, System }
+
+@derive(std.Json)
+priv struct Turn {
+    role: Role,
+    content: Vec<Piece> = [],
+    @std.Json(omit_empty: true)
+    output_config: Option<OutputConfig> = .None,
+}
+
+@derive(std.Json)
+priv struct BlockBinding { prefix_mismatch_behavior: str = "drop_block" }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum ThinkingConfig {
+    Disabled,
+    Adaptive { display: Display, @std.Json(omit_empty: true) block_binding: Option<BlockBinding> = .None },
+    Enabled { budget_tokens: u64, display: Display },
+}
+
+@derive(std.Json)
+priv struct Metadata { user_id: str }
+
+@derive(std.Json)
+priv struct Body {
+    model: str,
+    max_tokens: u64,
+    stream: bool = true,
+    @std.Json(omit_empty: true)
+    system: Vec<Piece> = [],
+    messages: Vec<Turn>,
+    @std.Json(omit_empty: true)
+    tools: Vec<ToolDefinition> = [],
+    @std.Json(omit_empty: true)
+    tool_choice: Option<ToolChoice> = .None,
+    @std.Json(omit_empty: true)
+    temperature: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    thinking: Option<ThinkingConfig> = .None,
+    @std.Json(omit_empty: true)
+    output_config: Option<OutputConfig> = .None,
+    @std.Json(omit_empty: true)
+    metadata: Option<Metadata> = .None,
+    @std.Json(omit_empty: true)
+    fallbacks: Vec<FallbackModel> = [],
+}
+
+/// A request ready to send.
+pub struct Prepared {
+    pub body: str,
+    /// Features for the `anthropic-beta` header.
+    pub betas: Vec<str>,
+    /// Some tool that only prefers strict arguments was sent with them.
+    pub leans_on_strict: bool,
+    /// The effort the reply was asked for, to be replayed with it later.
+    pub effort: Option<str>,
+}
+
+/// What stays the same while one request is built.
+priv struct Plan {
+    compat: Compat,
+    cache: Option<CacheControl>,
+    /// Sends strict schemas for tools that only prefer them.
+    lean_on_strict: bool,
+    /// Tool changes are sent where they happened.
+    native_tools: bool,
+    /// Sends the effort of each reply in front of it.
+    efforts: bool,
+}
+
+/// Builds the request. `transcript` must be resolved for what `compat` supports, and `now` dates the
+/// results of calls that never got one.
+pub fn prepare(
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    options: Options,
+    compat: Compat,
+    retention: pi.ai.CacheRetention,
+    lean_on_strict: bool,
+    now: u64,
+) -> Prepared fails { pi.ai.ProviderError } {
+    let first_tools: Vec<pi.ai.Tool> = if transcript.initial() is .Some(s) { s.tools_added.clone() } else { [] }
+    let prompt = if transcript.initial() is .Some(s) { s.text() } else { "" }
+    let off = model.reasoning && options.thinking is .Off && !lacks_off(model)
+    let plan = Plan {
+        cache: cache_control(compat, retention),
+        lean_on_strict,
+        // A list of only deferred tools is refused, so there has to be an active one from the start.
+        native_tools: compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_changes && !first_tools.is_empty(),
+        // Effort can't change between messages while thinking is off.
+        efforts: compat.supports_mid_convo_effort && !off,
+        compat: compat.clone(),
+    }
+    let effort: Option<str> = if options.thinking is .On { effort, .. } { effort.clone() } else { .None }
+    let active = effort.clone() ?? "high"
+
+    let messages = pi.ai.Transcript { messages: transcript.messages.clone() }.replay_for(model, now) { id, _ => wire_id(id) }
+    let turns = plan.turns(if transcript.initial().is_some() { messages[1..messages.len()] } else { messages[0..messages.len()] }, model)?
+    if plan.efforts { turns.push(Turn { role: .System, output_config: .Some(OutputConfig { effort: active.clone() }) }) }
+
+    let tool_cache: Option<CacheControl> = if compat.supports_cache_control_on_tools { plan.cache.clone() } else { .None }
+    let current = transcript.tools()
+    let tools = plan.definitions(if plan.native_tools { first_tools } else { current }, tool_cache)?
+    let leans = plan.lean_on_strict && leans_on_strict(transcript, compat)?
+    if plan.native_tools { tools.push(placeholder()) }
+
+    let (thinking, output_config) = thinking_for(model, options, plan, off)
+    let temperature: Option<f64> = if options.thinking is .On { .. } || !compat.supports_temperature || compat.supports_mid_convo_effort {
+        .None
+    } else {
+        options.base.temperature
+    }
+    let body = Body {
+        model: model.id.clone(),
+        max_tokens: options.base.max_tokens ?? model.max_tokens,
+        system: if prompt.is_empty() { [] } else { [.Text { text: prompt, cache_control: plan.cache.clone() }] },
+        messages: turns,
+        tools,
+        tool_choice: options.tool_choice.clone(),
+        temperature,
+        thinking,
+        output_config,
+        metadata: metadata_for(options.base),
+        fallbacks: compat.allowed_fallback_models.clone(),
+    }
+    Prepared {
+        body: std.json.encode(body),
+        betas: betas_for(model, options, plan, !current.is_empty()),
+        leans_on_strict: leans,
+        effort: if plan.efforts { .Some(active) } else { .None },
+    }
+}
+
+/// Whether the catalog says this model can't stop thinking.
+priv fn lacks_off(model: pi.ai.Model) -> bool {
+    if model.thinking_level_map.get_view("off") is .Some(word) { word.is_none() } else { false }
+}
+
+priv fn cache_control(compat: Compat, retention: pi.ai.CacheRetention) -> Option<CacheControl> {
+    match retention {
+        .None => .None,
+        .Long if compat.supports_long_cache_retention => .Some(CacheControl { ttl: .Some("1h") }),
+        _ => .Some(CacheControl {}),
+    }
+}
+
+priv fn metadata_for(base: pi.ai.RequestOptions) -> Option<Metadata> {
+    let .Some(facts) = base.metadata else { return .None }
+    if facts.get_view("user_id") is .Some(id) && id is .Str(user_id) { .Some(Metadata { user_id: user_id.clone() }) } else { .None }
+}
+
+priv fn thinking_for(model: pi.ai.Model, options: Options, plan: Plan, off: bool) -> (Option<ThinkingConfig>, Option<OutputConfig>) {
+    let display = options.display
+    if off { return (.Some(.Disabled), .None) }
+    if plan.efforts {
+        // The marker before each reply sets its effort. The request's own is part of the cached prefix,
+        // so it never changes, and it is the lowest because organizations may cap it.
+        let binding: Option<BlockBinding> = .Some(BlockBinding {})
+        return (.Some(.Adaptive { display, block_binding: binding }), .Some(OutputConfig { effort: "low" }))
+    }
+    let .On { budget, effort } = options.thinking else { return (.None, .None) }
+    if !model.reasoning { return (.None, .None) }
+    if !plan.compat.force_adaptive_thinking {
+        return (.Some(.Enabled { budget_tokens: if budget == 0 { MIN_BUDGET } else { budget }, display }), .None)
+    }
+    let config: Option<OutputConfig> = if effort is .Some(e) { .Some(OutputConfig { effort: e.clone() }) } else { .None }
+    (.Some(.Adaptive { display }), config)
+}
+
+/// The features for this request. A configured `anthropic-beta` header replaces them all, and a null
+/// one turns them off.
+priv fn betas_for(model: pi.ai.Model, options: Options, plan: Plan, has_tools: bool) -> Vec<str> {
+    let configured: Option<Option<str>> = .None
+    model.headers.for_each() { name, value =>
+        if name.lower() == "anthropic-beta" { configured = .Some(.Some(value.clone())) }
+    }
+    options.base.headers.for_each() { name, value =>
+        if name.lower() == "anthropic-beta" { configured = .Some(value.clone()) }
+    }
+    let betas: Vec<str> = []
+    if configured is .Some(own) {
+        for feature in (own ?? "").split(",") {
+            let name = feature.trim()
+            if !name.is_empty() && !betas.contains(name) { betas.push(name.clone()) }
+        }
+        return betas
+    }
+    if has_tools && !plan.compat.supports_eager_tool_input_streaming { betas.push(FINE_GRAINED_TOOL_STREAMING.clone()) }
+    if model.reasoning && options.interleaved && options.thinking is .On { .. } && !plan.compat.force_adaptive_thinking {
+        betas.push(INTERLEAVED_THINKING.clone())
+    }
+    if !plan.compat.allowed_fallback_models.is_empty() { betas.push(SERVER_SIDE_FALLBACK.clone()) }
+    if plan.compat.supports_mid_convo_effort {
+        betas.push(MID_CONVERSATION_OUTPUT_CONFIG.clone())
+        betas.push(THINKING_BINDING_CONTROLS.clone())
+    }
+    if plan.native_tools { betas.push(INLINE_TOOLS.clone()) }
+    betas
+}
+
+/// An id Anthropic accepts, made from one another provider gave out.
+priv fn wire_id(id: str) -> str {
+    let out = ""
+    for c in id.chars() {
+        if out.len() == MAX_ID { break }
+        if is_id_char(c) { out.push_byte((c & 127).to_u8()) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn is_id_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+// Messages.
+
+/// The conversation as turns, with the cache breakpoint on the last block.
+///
+/// A later system message waits for the next reply that is sent, or for the end. Results have to
+/// follow their calls directly, so it can't go between them.
+priv fn Plan.turns(p: Plan, messages: [pi.ai.Message], model: pi.ai.Model) -> Vec<Turn> fails { pi.ai.ProviderError } {
+    let turns: Vec<Turn> = []
+    let waiting: Vec<Turn> = []
+    // Images of failed results, which go after every result of the turn.
+    let images: Vec<Piece> = []
+    let in_results = false
+    for m in messages {
+        if in_results && !(m is .ToolResult(_)) {
+            turns.add_to_last(move images)
+            images = []
+            in_results = false
+        }
+        match m {
+            .System(s) => {
+                let content = p.update(s)?
+                if !content.is_empty() { waiting.push(Turn { role: .System, content }) }
+            }
+            .User(u) => {
+                let content = user_pieces(u.content)
+                if !content.is_empty() { turns.push(Turn { role: .User, content }) }
+            }
+            .Assistant(a) => {
+                let content = p.reply_pieces(a)
+                if content.is_empty() { continue }
+                turns.append_move(move waiting)
+                waiting = []
+                if p.efforts && a.effort_from(model) is .Some(effort) {
+                    turns.push(Turn { role: .System, output_config: .Some(OutputConfig { effort }) })
+                }
+                turns.push(Turn { role: .Assistant, content })
+            }
+            .ToolResult(r) => {
+                let split = r.split_error()
+                let content = result_pieces(if split is .Some(s) { s.content } else { r.content })
+                if split is .Some(s) {
+                    images.push(.Text { text: s.caption.clone() })
+                    for image in s.images { images.push(image_piece(image)) }
+                }
+                let piece: Piece = .ToolResult { tool_use_id: r.tool_call_id.clone(), content, is_error: r.is_error }
+                if in_results { turns.add_to_last([piece]) } else { turns.push(Turn { role: .User, content: [piece] }) }
+                in_results = true
+            }
+        }
+    }
+    if in_results { turns.add_to_last(move images) }
+    turns.append_move(move waiting)
+    if p.cache is .Some(cache) { mark_last(mut turns, cache) }
+    turns
+}
+
+/// Adds to the content of the turn before.
+priv fn std.Vec.add_to_last(mut turns: Vec<Turn>, move pieces: Vec<Piece>) {
+    if turns.is_empty() { return }
+    turns[turns.len() - 1].content.append_move(move pieces)
+}
+
+/// The effort of a reply this provider gave, to be replayed in front of it.
+priv fn pi.ai.AssistantMessage.effort_from(a: pi.ai.AssistantMessage, model: pi.ai.Model) -> Option<str> {
+    if a.api != "anthropic-messages" || a.provider != model.provider { return .None }
+    let .Some(level) = a.provider_thinking_level else { return .None }
+    if level is "low" | "medium" | "high" | "xhigh" | "max" { .Some(level.clone()) } else { .None }
+}
+
+/// Lets Anthropic cache everything up to the end of the last user or system turn.
+priv fn mark_last(mut turns: Vec<Turn>, cache: CacheControl) {
+    if turns.is_empty() { return }
+    let last = turns.len() - 1
+    if turns[last].role is .Assistant || turns[last].content.is_empty() { return }
+    let at = turns[last].content.len() - 1
+    turns[last].content[at] = match std.mem.replace(mut turns[last].content[at], .Text { text: "" }) {
+        .Text { text, .. } => .Text { text, cache_control: .Some(cache.clone()) },
+        .Image { source, .. } => .Image { source, cache_control: .Some(cache.clone()) },
+        .ToolResult { tool_use_id, content, is_error, .. } => {
+            .ToolResult { tool_use_id, content, is_error, cache_control: .Some(cache.clone()) }
+        }
+        .ToolAddition { tool, .. } => .ToolAddition { tool, cache_control: .Some(cache.clone()) },
+        .ToolRemoval { tool, .. } => .ToolRemoval { tool, cache_control: .Some(cache.clone()) },
+        other => other,
+    }
+}
+
+priv fn Plan.update(p: Plan, s: pi.ai.SystemMessage) -> Vec<Piece> fails { pi.ai.ProviderError } {
+    let pieces: Vec<Piece> = []
+    let text = s.update_text()
+    if !text.is_empty() { pieces.push(.Text { text }) }
+    if !p.native_tools { return pieces }
+    for gone in s.tools_removed {
+        // A new definition replaces the old one by itself.
+        if s.tools_added.any({ t => t.name == gone.name }) { continue }
+        pieces.push(.ToolRemoval { tool: .ToolReference { name: gone.name.clone() } })
+    }
+    for definition in move p.definitions(s.tools_added, .None)? { pieces.push(.ToolAddition { tool: .ToolDefinition { definition } }) }
+    pieces
+}
+
+priv fn user_pieces(content: pi.ai.Content) -> Vec<Piece> {
+    match content {
+        .Text(text) => if text.trim().is_empty() { [] } else { [.Text { text: text.clone() }] },
+        .Parts(parts) => {
+            let pieces: Vec<Piece> = []
+            for part in parts {
+                match part {
+                    .Text(block) => if !block.text.trim().is_empty() { pieces.push(.Text { text: block.text.clone() }) },
+                    .Image(image) => pieces.push(image_piece(image)),
+                }
+            }
+            pieces
+        }
+    }
+}
+
+priv fn image_piece(image: pi.ai.ImageBlock) -> Piece {
+    .Image { source: source_of(image) }
+}
+
+priv fn source_of(image: pi.ai.ImageBlock) -> ImageSource {
+    ImageSource { media_type: image.mime_type.clone(), data: image.data.clone() }
+}
+
+/// A tool's output. Images need some text beside them.
+priv fn result_pieces(parts: [pi.ai.Part]) -> pi.ai.TextOr<ResultPiece> {
+    let pieces: Vec<ResultPiece> = []
+    let texts: u64 = 0
+    for part in parts {
+        if part is .Text(_) { texts += 1 }
+    }
+    if texts == parts.len() { return .Text(pi.ai.text_of(parts)) }
+    if texts == 0 { pieces.push(.Text { text: "(see attached image)" }) }
+    for part in parts {
+        pieces.push(match part {
+            .Text(block) => .Text { text: block.text.clone() },
+            .Image(image) => .Image { source: source_of(image) },
+        })
+    }
+    .Parts(pieces)
+}
+
+priv fn Plan.reply_pieces(p: Plan, a: pi.ai.AssistantMessage) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    for block in a.content {
+        match block {
+            .Text(text) => if !text.text.trim().is_empty() { pieces.push(.Text { text: text.text.clone() }) },
+            .ToolCall(call) => pieces.push(.ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.arguments.clone() }),
+            .Thinking(t) => {
+                let signature = t.thinking_signature.clone() ?? ""
+                let signed = !signature.trim().is_empty()
+                if t.redacted ?? false {
+                    pieces.push(.RedactedThinking { data: signature })
+                } else if signed || (p.compat.allow_empty_signature && !t.thinking.trim().is_empty()) {
+                    pieces.push(.Thinking { thinking: t.thinking.clone(), signature: if signed { signature } else { "" } })
+                } else if !t.thinking.trim().is_empty() {
+                    // An aborted reply has unsigned reasoning, which Anthropic only takes as text.
+                    pieces.push(.Text { text: t.thinking.clone() })
+                }
+            }
+        }
+    }
+    pieces
+}
+
+// Tools.
+
+priv fn Plan.definitions(p: Plan, tools: [pi.ai.Tool], cache: Option<CacheControl>) -> Vec<ToolDefinition> fails { pi.ai.ProviderError } {
+    let out: Vec<ToolDefinition> = []
+    for tool in tools {
+        let strict = p.strict_parameters(tool)?
+        out.push(ToolDefinition {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            eager_input_streaming: if p.compat.supports_eager_tool_input_streaming { .Some(true) } else { .None },
+            strict: if strict.is_some() { .Some(true) } else { .None },
+            input_schema: if strict is .Some(schema) { input_schema(schema, true) } else { input_schema(tool.parameters, false) },
+            cache_control: if out.len() + 1 == tools.len() { cache.clone() } else { .None },
+        })
+    }
+    out
+}
+
+priv fn Plan.strict_parameters(p: Plan, tool: pi.ai.Tool) -> Option<std.json.Value> fails { pi.ai.ProviderError } {
+    if !p.lean_on_strict && tool.prefers_strict() { return .None }
+    tool.strict_parameters(p.compat.supports_strict_tools) { key, value => refuses_strict(key, value) }?
+}
+
+/// Whether some tool that only prefers strict arguments gets them.
+priv fn leans_on_strict(transcript: pi.ai.Transcript, compat: Compat) -> bool fails { pi.ai.ProviderError } {
+    for tool in transcript.declared_tools() {
+        if !tool.prefers_strict() { continue }
+        let strict = tool.strict_parameters(compat.supports_strict_tools) { k, v => refuses_strict(k, v) }?
+        if strict.is_some() { return true }
+    }
+    false
+}
+
+/// Keywords that make Anthropic refuse a request with strict tools.
+/// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations
+priv fn refuses_strict(key: str, value: std.json.Value) -> bool {
+    match key {
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "maxItems" | "uniqueItems" => true,
+        "minContains" | "maxContains" | "minProperties" | "maxProperties" => true,
+        "minItems" => !(value.as_u64() is .Some(0 | 1)),
+        "format" => !(value.as_str() is .Some("date-time" | "time" | "date" | "duration" | "email" | "hostname" | "uri" | "ipv4" | "ipv6" | "uuid")),
+        _ => false,
+    }
+}
+
+/// The schema Anthropic takes. At the root it refuses combinators such as `anyOf`, so only what
+/// arguments need is kept, unless `whole` says the schema is already in the strict subset.
+priv fn input_schema(schema: std.json.Value, whole: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str("object"))
+    out.push("properties", (try schema.get("properties")).unwrap_or(std.json.object().finish()))
+    let nothing: Vec<std.json.Value> = []
+    out.push("required", (try schema.get("required")).unwrap_or(.List(nothing.items)))
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let keep = match keys[i] {
+                "type" | "properties" | "required" => false,
+                "additionalProperties" | "$$schema" | "$$defs" | "definitions" => true,
+                _ => whole,
+            }
+            if keep { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.finish()
+}
+
+/// A deferred tool that is always declared with native tool changes. Anthropic adds text to the
+/// prompt when a request may change tools, and declaring this from the start keeps that text in the
+/// cached prefix. The model never sees it.
+priv fn placeholder() -> ToolDefinition {
+    ToolDefinition {
+        name: "__pi_deferred_placeholder__",
+        description: "Reserved placeholder. Never available. Never call this.",
+        input_schema: input_schema(.Null, false),
+        defer_loading: .Some(true),
+    }
+}

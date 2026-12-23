@@ -1,0 +1,105 @@
+// How Pi introduces itself to providers.
+namespace pi.ai
+
+const FIRST_PARTY_HOST: str = "pi.dev"
+const NVIDIA_HOST: str = "integrate.api.nvidia.com"
+const OPENCODE_HOST: str = "opencode.ai"
+
+/// The version of the TypeScript release this port follows.
+pub const VERSION: str = "1.11.0"
+
+@derive(Eq)
+pub enum UserAgent {
+    /// With the version and the platform.
+    Detailed,
+    Short,
+    Custom { value: str },
+}
+
+/// The app requests are credited to. Some providers rank or bill by it.
+@derive(std.Json, Eq)
+pub struct Attribution {
+    pub name: str,
+    pub url: str,
+    @std.Json(omit_empty: true)
+    pub categories: Vec<str> = [],
+}
+
+/// Pi's own attribution.
+pub fn Attribution.pi() -> Attribution {
+    Attribution { name: "pi", url: "https://pi.dev", categories: ["cli-agent"] }
+}
+
+@derive(Eq)
+pub struct ClientIdentity {
+    pub user_agent: UserAgent = .Detailed,
+    pub attribution: Option<Attribution> = .None,
+    pub version: str = VERSION,
+    /// The app built on `pi.ai`. Only Pi's own services are told.
+    pub client: str = "pi-ai",
+}
+
+/// The value for Pi's own services, which includes the client.
+pub fn ClientIdentity.user_agent_for_pi(who: ClientIdentity) -> str { who.agent_line(who.client) }
+
+priv fn ClientIdentity.agent_line(who: ClientIdentity, client: str) -> str {
+    let suffix = if client.is_empty() { "" } else { " $client" }
+    match who.user_agent {
+        .Custom(value) => value.clone(),
+        .Short => "pi$suffix",
+        .Detailed => "pi/${who.version} (${platform()}; blood)$suffix",
+    }
+}
+
+/// The platform by the name Node gives it, which is what providers see from other releases of Pi.
+priv fn platform() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "win32",
+        .Wasm => "wasm",
+    }
+}
+
+/// Default headers for a request to `model`: the user agent, then the provider's attribution.
+pub fn ClientIdentity.headers_for(who: ClientIdentity, model: Model) -> Vec<(str, str)> {
+    let host = host_of(model.base_url)
+    let first_party = host == FIRST_PARTY_HOST || host.ends_with(".pi.dev")
+    let headers: Vec<(str, str)> = [("User-Agent", who.agent_line(if first_party { who.client } else { "" }))]
+    let .Some(app) = who.attribution else { return headers }
+    if model.is_openrouter() {
+        headers.push(("HTTP-Referer", app.url.clone()))
+        headers.push(("X-OpenRouter-Title", app.name.clone()))
+        if !app.categories.is_empty() { headers.push(("X-OpenRouter-Categories", std.text.join(app.categories, ","))) }
+    } else if model.provider == "nvidia" || host == NVIDIA_HOST {
+        // NVIDIA expects a capitalized origin, such as `Pi`.
+        headers.push(("X-BILLING-INVOKE-ORIGIN", capitalized(app.name)))
+    } else if model.is_opencode() {
+        headers.push(("x-opencode-client", app.name.clone()))
+    }
+    headers
+}
+
+pub fn Model.is_opencode(m: Model) -> bool {
+    m.provider == "opencode" || m.provider == "opencode-go" || host_of(m.base_url) == OPENCODE_HOST
+}
+
+priv fn capitalized(word: str) -> str {
+    if word.is_empty() { return "" }
+    let end = word.floor_char_boundary(1)
+    if end == 0 { return word.clone() }
+    "${std.text.upper(word[0..end])}${word[end..word.len()]}"
+}
+
+/// The host of a URL in lower case, without its port. Empty when there is none.
+pub fn host_of(url: str) -> str {
+    let start = url.find("://") catch { NotFound {} => return "" }
+    let rest = url[start + 3..url.len()]
+    let end: u64 = 0
+    while end < rest.len() && !(rest.byte(end) is '/' | '?' | '#') { end += 1 }
+    let authority = rest[0..end]
+    let at = authority.find("@") catch { NotFound {} => std.u64.MAX }
+    let host = if at == std.u64.MAX { authority } else { authority[at + 1..authority.len()] }
+    let colon = host.find(":") catch { NotFound {} => host.len() }
+    host[0..colon].lower()
+}

@@ -1,0 +1,52 @@
+// Request headers, gathered from several places before they are sent.
+namespace pi.ai
+
+/// Headers by name, whatever the case. The last value set wins, and null removes one.
+pub struct Headers {
+    priv list: std.OrderedMap<str, (str, str)> = std.OrderedMap.new(),
+}
+
+pub fn Headers.new() -> Headers { Headers {} }
+
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let key = name.lower()
+    let _ = h.list.remove(key)
+    h.list.insert(key, (name.clone(), value.clone()))
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) { let _ = h.list.remove(name.lower()) }
+
+/// Sets or removes every header of `changes`.
+pub fn Headers.apply(mut h: Headers, changes: Map<str, Option<str>>) {
+    changes.for_each() { name, value =>
+        match value {
+            .Some(v) => h.set(name, v),
+            .None => h.remove(name),
+        }
+    }
+}
+
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    if h.list.get_view(name.lower()) is .Some(entry) { .Some(entry.1.clone()) } else { .None }
+}
+
+/// Whether the header is there and not blank.
+pub fn Headers.has(h: Headers, name: str) -> bool {
+    if h.get(name) is .Some(v) { !v.trim().is_empty() } else { false }
+}
+
+pub fn Headers.entries(h: Headers) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    h.list.for_each() { _, entry => out.push(entry.clone()) }
+    out
+}
+
+/// What every adapter starts from: Pi's identity, then `own`, then the model's, then the caller's.
+pub fn Headers.for_request(model: Model, options: RequestOptions, own: [(str, str)]) -> Headers {
+    let h = Headers.new()
+    for (name, value) in options.identity.headers_for(model) { h.set(name, value) }
+    for (name, value) in own { h.set(name, value) }
+    model.headers.for_each() { name, value => h.set(name, value) }
+    h.apply(options.headers)
+    h
+}

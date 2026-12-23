@@ -1,0 +1,149 @@
+// Mirrors packages/ai/test/anthropic-strict-tool-fallback.test.ts and the client setup tests.
+namespace pi.ai.anthropic
+
+const GRAMMAR_ERROR: str = "The compiled grammar is too large, which would cause performance issues."
+
+priv fn strict_model() -> pi.ai.Model fails { std.json.Bad } {
+    let model = pi.ai.testing.model("anthropic-messages", "anthropic")
+    model.compat = .Some(std.json.Value.parse(r#"{"supportsStrictTools":true,"sendSessionAffinityHeaders":true}"#)?)
+    model
+}
+
+/// A conversation with one tool, strict as `strict` says.
+priv fn with_tool(strict: str) -> pi.ai.Transcript fails { std.json.Bad } {
+    let schema = r#"{"type":"object","properties":{"value":{"type":"string"},"optional":{"type":"number"}},"required":["value"]}"#
+    let sampling = if strict.is_empty() { "" } else { ",\"constrainedSampling\":{\"type\":\"json_schema\",\"strict\":\"$strict\"}" }
+    let tool = "{\"name\":\"lookup\",\"description\":\"Look up\",\"parameters\":$schema$sampling}"
+    let context: pi.ai.Context = std.json.decode("{\"tools\":[$tool],\"messages\":[{\"role\":\"user\",\"content\":\"Hello\",\"timestamp\":1}]}")?
+    context.into_transcript()
+}
+
+priv fn refusal(status: u16, kind: str, message: str) -> http.StubReply {
+    pi.ai.testing.reply(status, [], "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":\"$message\"}}")
+}
+
+priv fn success(stop: str) -> http.StubReply {
+    pi.ai.testing.reply(200, [], pi.ai.testing.typed_events([
+        r#"{"type":"message_start","message":{"id":"msg_test","model":"test-model","usage":{"input_tokens":10,"output_tokens":0}}}"#,
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":1}}",
+        r#"{"type":"message_stop"}"#,
+    ]))
+}
+
+priv fn keyed(session: str) -> Options {
+    Options { base: pi.ai.RequestOptions { api_key: .Some("test-key"), session_id: .Some(session.clone()) } }
+}
+
+test "a refused strict tool is sent again without strict, and the session remembers" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), pi.ai.testing.Script.InMemory, pi.ai.testing.ScriptedClient,
+        pi.ai.WireHooks.Silent, pi.ai.SessionFacts.InMemory, std.sys.Env.Empty, std.sys.Random.Fixed,
+        std.sys.Clock.Test, pi.ai.testing.InstantPause,
+    } {
+        pi.ai.testing.Script.queue(refusal(400, "invalid_request_error", GRAMMAR_ERROR))
+        pi.ai.testing.Script.queue(success("end_turn"))
+        pi.ai.testing.Script.queue(success("end_turn"))
+        let model = strict_model()?
+        let transcript = with_tool("prefer")?
+        let events: Vec<pi.ai.StreamEvent> = []
+        let reply = stream(model, transcript, keyed("s1")) { event, _ => events.push(event.clone()) }
+        assert reply.stop_reason is .Stop
+        assert events == [.Start]
+        assert reply.diagnostics.len() == 1
+        assert reply.diagnostics[0].kind == "anthropic_strict_tools_fallback"
+        assert reply.diagnostics[0].details is .Some(d) && d.encode() == r#"{"reason":"strict_tool_limits_exceeded"}"#
+        let _ = stream(model, transcript, keyed("s1")) { _, _ => {} }
+        let sent = pi.ai.testing.sent_bodies()
+        assert sent.len() == 3
+        assert sent[0].contains(r#""strict":true"#) && sent[0].contains(r#""required":["value","optional"]"#)
+        assert !sent[1].contains("strict") && sent[1].contains(r#""required":["value"]"#)
+        assert sent[2] == sent[1]
+        let request = http.ClientStubCtrl.requests()[0].clone()
+        assert request.url == "https://provider.example/v1/messages?beta=true"
+        assert request.headers.get("x-api-key") == .Some("test-key")
+        assert request.headers.get("anthropic-version") == .Some("2023-06-01")
+        assert request.headers.get("x-session-affinity") == .Some("s1")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "other refusals are final" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), pi.ai.testing.Script.InMemory, pi.ai.testing.ScriptedClient,
+        pi.ai.WireHooks.Silent, pi.ai.SessionFacts.InMemory, std.sys.Env.Empty, std.sys.Random.Fixed,
+        std.sys.Clock.Test, pi.ai.testing.InstantPause,
+    } {
+        let model = strict_model()?
+        for (strict, status, kind, message) in [
+            ("require", 400u16, "invalid_request_error", GRAMMAR_ERROR),
+            ("", 400, "invalid_request_error", GRAMMAR_ERROR),
+            ("prefer", 400, "invalid_request_error", "Invalid tool schema"),
+            ("prefer", 400, "authentication_error", GRAMMAR_ERROR),
+            ("prefer", 500, "invalid_request_error", GRAMMAR_ERROR),
+        ] {
+            http.ClientStubCtrl.clear_requests()
+            pi.ai.testing.Script.queue(refusal(status, kind, message))
+            let reply = stream(model, with_tool(strict)?, keyed("s2")) { _, _ => {} }
+            assert reply.stop_reason is .Error
+            assert reply.error_message is .Some(text) && text.contains(message)
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "output that broke its schema makes the next attempt go without" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), pi.ai.testing.Script.InMemory, pi.ai.testing.ScriptedClient,
+        pi.ai.WireHooks.Silent, pi.ai.SessionFacts.InMemory, std.sys.Env.Empty, std.sys.Random.Fixed,
+        std.sys.Clock.Test, pi.ai.testing.InstantPause,
+    } {
+        pi.ai.testing.Script.queue(success("schema_enforcement_failed"))
+        pi.ai.testing.Script.queue(success("end_turn"))
+        let model = strict_model()?
+        let failed = stream(model, with_tool("prefer")?, keyed("s3")) { _, _ => {} }
+        assert failed.stop_reason is .Error
+        assert failed.diagnostics.len() == 1
+        let reply = stream(model, with_tool("prefer")?, keyed("s3")) { _, _ => {} }
+        assert reply.stop_reason is .Stop
+        assert !pi.ai.testing.sent_bodies()[1].contains("strict")
+    }
+}
+
+test "a request without a key never leaves, and a cancelled one says so" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), pi.ai.testing.Script.InMemory, pi.ai.testing.ScriptedClient,
+        pi.ai.WireHooks.Silent, pi.ai.SessionFacts.InMemory, std.sys.Env.Empty, std.sys.Random.Fixed,
+        std.sys.Clock.Test, pi.ai.testing.InstantPause,
+    } {
+        let model = strict_model()?
+        let keyless = stream(model, with_tool("")?, Options {}) { _, _ => {} }
+        assert keyless.error_message == .Some("No API key for provider: anthropic")
+        assert http.ClientStubCtrl.request_count() == 0
+        pi.ai.testing.Script.queue(.Err { kind: .Cancelled })
+        let cancelled = stream(model, with_tool("")?, keyed("s4")) { _, _ => {} }
+        assert cancelled.stop_reason is .Aborted
+        assert cancelled.error_message == .Some("Request was aborted")
+        // Broken off after a reply had started.
+        pi.ai.testing.Script.queue(.BodyErr { kind: .Transport { detail: "reset" } })
+        let broken = stream(model, with_tool("")?, keyed("s4")) { _, _ => {} }
+        assert broken.stop_reason is .Error
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Copilot gets a bearer token and facts about the request" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), pi.ai.testing.Script.InMemory, pi.ai.testing.ScriptedClient,
+        pi.ai.WireHooks.Silent, pi.ai.SessionFacts.InMemory, std.sys.Env.Empty, std.sys.Random.Fixed,
+        std.sys.Clock.Test, pi.ai.testing.InstantPause,
+    } {
+        pi.ai.testing.Script.queue(success("end_turn"))
+        let model = pi.ai.testing.model("anthropic-messages", "github-copilot")
+        let _ = stream(model, with_tool("")?, keyed("s5")) { _, _ => {} }
+        let headers = http.ClientStubCtrl.requests()[0].headers.clone()
+        assert headers.get("authorization") == .Some("Bearer test-key")
+        assert headers.get("x-api-key") == .None
+        assert headers.get("x-initiator") == .Some("user")
+        assert headers.get("openai-intent") == .Some("conversation-edits")
+    }
+}

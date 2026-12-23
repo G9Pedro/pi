@@ -1,0 +1,166 @@
+// Streams replies from the Anthropic Messages API.
+namespace pi.ai.anthropic
+
+const API_VERSION: str = "2023-06-01"
+/// Claude 5.6 and later stop with this when the output can't follow a strict schema.
+const SCHEMA_ENFORCEMENT_FAILED: str = "schema_enforcement_failed"
+
+/// Asks `model` for the next reply and reports it as it arrives.
+///
+/// A request that fails or is cancelled still returns a reply, with what had arrived and the reason
+/// in `error_message`. Only failures of `on_event` itself are passed on.
+pub fn stream(
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    options: Options,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) -> pi.ai.AssistantMessage
+    needs { http.Client, pi.ai.WireHooks, pi.ai.SessionFacts, std.sys.Clock, std.sys.Env, std.sys.Random, pi.ai.Pause }
+    fails E {
+    let decoder = Decoder.new(model.clone(), pi.ai.now_ms())
+    try {
+        converse(mut decoder, model, transcript, options, on_event)?
+    } catch {
+        pi.ai.ProviderError { message, .. } => decoder.reply.draft.message.give_up(.Error, message)
+        pi.ai.Aborted {} => decoder.reply.draft.message.give_up(.Aborted, "Request was aborted")
+        _ => ?
+    }
+    decoder.into_message()
+}
+
+/// `stream` with the settings that give `base.reasoning` on this model.
+pub fn stream_simple(
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    base: pi.ai.RequestOptions,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) -> pi.ai.AssistantMessage
+    needs { http.Client, pi.ai.WireHooks, pi.ai.SessionFacts, std.sys.Clock, std.sys.Env, std.sys.Random, pi.ai.Pause }
+    fails E {
+    let options = Options.from_request(base.clone(), model, transcript) catch {
+        pi.ai.ProviderError { message, .. } => {
+            let draft = pi.ai.Draft.reply_from(model, pi.ai.now_ms())
+            draft.message.give_up(.Error, message)
+            return draft.message
+        }
+    }
+    stream(model, transcript, options, on_event)?
+}
+
+priv fn converse(
+    mut decoder: Decoder,
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    options: Options,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+)
+    needs { http.Client, pi.ai.WireHooks, pi.ai.SessionFacts, std.sys.Clock, std.sys.Env, std.sys.Random, pi.ai.Pause }
+    fails { pi.ai.ProviderError, pi.ai.Aborted, E } {
+    let compat = Compat.of(model)?
+    let retention = options.base.retention()
+    let resolved = transcript.resolve(compat.supports_mid_convo_system_messages)
+    let session = options.base.session_id.clone() ?? ""
+    let request = prepare(
+        model, resolved, options, compat, retention, !pi.ai.SessionFacts.strict_tools_refused(session), pi.ai.now_ms(),
+    )?
+    let reply = try { request.send(model, resolved, options.base, compat, retention)? } catch {
+        pi.ai.ProviderError { message, status, body } => {
+            // Only a refused request is worth another try, never a reply that has started.
+            let refusal = pi.ai.ProviderError { message, status, body }
+            let .Some(reason) = strict_refusal(refusal) else { fail refusal }
+            if !request.leans_on_strict { fail refusal }
+            decoder.stop_leaning(session, reason, .Some(refusal.message.clone()))
+            request = prepare(model, resolved, options, compat, retention, false, pi.ai.now_ms())?
+            request.send(model, resolved, options.base, compat, retention)?
+        }
+        _ => ?
+    }
+    defer pi.ai.hang_up(move reply)
+    decoder.reply.draft.message.provider_thinking_level = request.effort.clone()
+    on_event(.Start, decoder.draft())?
+    pi.ai.receive(mut reply, model) { bytes => decoder.push(bytes, on_event)? }?
+    if request.leans_on_strict && decoder.draft().message.raw_stop_reason is .Some(why) && why == SCHEMA_ENFORCEMENT_FAILED {
+        // The reply is useless, but the next attempt can't fail this way.
+        decoder.stop_leaning(session, SCHEMA_ENFORCEMENT_FAILED, .None)
+    }
+    decoder.finish(pi.ai.now_ms(), on_event)?
+}
+
+priv fn Prepared.send(
+    p: Prepared,
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    base: pi.ai.RequestOptions,
+    compat: Compat,
+    retention: pi.ai.CacheRetention,
+) -> http.BodyHandle
+    needs { http.Client, pi.ai.WireHooks, std.sys.Clock, std.sys.Random, pi.ai.Pause }
+    fails { pi.ai.ProviderError, pi.ai.Aborted } {
+    let headers = headers_for(model, transcript, base, compat, retention)?
+    headers.remove("anthropic-beta")
+    if !p.betas.is_empty() { headers.set("anthropic-beta", std.text.join(p.betas, ",")) }
+    pi.ai.send(model, "${model.base_url}/v1/messages?beta=true", headers, p.body, base)?
+}
+
+priv fn headers_for(
+    model: pi.ai.Model,
+    transcript: pi.ai.Transcript,
+    base: pi.ai.RequestOptions,
+    compat: Compat,
+    retention: pi.ai.CacheRetention,
+) -> pi.ai.Headers fails { pi.ai.ProviderError } {
+    let own: Vec<(str, str)> = [
+        ("accept", "application/json"),
+        ("anthropic-version", API_VERSION.clone()),
+        ("anthropic-dangerous-direct-browser-access", "true"),
+    ]
+    let on_copilot = model.provider == "github-copilot"
+    if base.api_key is .Some(key) && !key.is_empty() {
+        if key.contains("sk-ant-oat") {
+            fail pi.ai.ProviderError { message: "Claude subscription tokens are not supported. Use an Anthropic API key." }
+        }
+        own.push(if on_copilot { ("authorization", "Bearer $key") } else { ("x-api-key", key.clone()) })
+    }
+    if on_copilot {
+        own.append_move(pi.ai.copilot_headers(transcript.messages))
+    } else if retention is .Short | .Long && base.session_id is .Some(session) && compat.affinity_header(model) is .Some(name) {
+        own.push((name, session.clone()))
+    }
+    let headers = pi.ai.Headers.for_request(model, base, own)
+    if !headers.has("authorization") && !headers.has("x-api-key") && !headers.has("cf-aig-authorization") {
+        fail pi.ai.ProviderError { message: "No API key for provider: ${model.provider}" }
+    }
+    headers
+}
+
+/// Goes without preferred strict tools for the rest of the session, and says so on the reply.
+priv fn Decoder.stop_leaning(mut d: Decoder, session: str, reason: str, move error: Option<str>)
+    needs { pi.ai.SessionFacts, std.sys.Clock } {
+    if !session.is_empty() { pi.ai.SessionFacts.refuse_strict_tools(session) }
+    let details = std.json.object()
+    details.push("reason", .Str(reason.clone()))
+    d.reply.draft.message.diagnostics.push(pi.ai.Diagnostic {
+        kind: "anthropic_strict_tools_fallback",
+        timestamp: pi.ai.now_ms(),
+        error: error.map() { move message => pi.ai.DiagnosticError { message } },
+        details: .Some(details.finish()),
+    })
+}
+
+@derive(std.Json)
+priv struct WireErrorDetails {
+    @std.Json(rename: "type")
+    kind: str = "",
+}
+
+@derive(std.Json)
+priv struct WireError { error: WireErrorDetails = WireErrorDetails {} }
+
+/// Why the strict tools made Anthropic refuse the request, if they did.
+priv fn strict_refusal(e: pi.ai.ProviderError) -> Option<str> {
+    if !(e.status is .Some(400)) { return .None }
+    let .Some(body) = e.body else { return .None }
+    let answer = std.json.decode<WireError>(body) catch { std.json.Bad { .. } => return .None }
+    if answer.error.kind != "invalid_request_error" { return .None }
+    pi.ai.strict_tools_problem(body)
+}

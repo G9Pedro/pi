@@ -1,0 +1,107 @@
+// Mirrors packages/ai/test/provider-retry.test.ts.
+namespace pi.ai
+
+/// Remembers the statuses it was told about.
+priv shareable service SeenStatuses { fn all() -> Vec<u16>; }
+
+priv layer RecordingHooks: WireHooks, SeenStatuses {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<u16>>> = std.sync.Shared.new_mutex([])
+    fn on_payload(payload: str, model: Model) -> Option<str> { .Some("[$payload]") }
+    fn on_response(status: u16, headers: http.ClientHeaders, model: Model) { seen.with_mutex() { mut all => all.push(status) } }
+    fn on_reply_bytes(bytes: [u8], model: Model) {}
+    fn all() -> Vec<u16> { seen.with_mutex() { mut all => all.clone() } }
+}
+
+/// The whole reply to one request, or what went wrong.
+priv fn fetch(retry: RetryPolicy) -> str needs { http.Client, WireHooks, std.sys.Clock, std.sys.Random, Pause } {
+    try {
+        let model = testing.model("test", "test")
+        let options = RequestOptions { retry }
+        let reply = send(model, "https://provider.example/v1", Headers.new(), "{}", options)?
+        defer hang_up(move reply)
+        let text = ""
+        receive(mut reply, model) { bytes => text.push(std.text.from_utf8_lossy(bytes)) }?
+        text
+    } catch {
+        ProviderError { message, .. } => "error: $message"
+        Aborted {} => "aborted"
+    }
+}
+
+test "waits as long as the provider asks, then sends again" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), testing.Script.InMemory, testing.ScriptedClient,
+        RecordingHooks, std.sys.Clock.Test, testing.InstantPause, std.sys.Random.Fixed,
+    } {
+        testing.Script.queue(testing.reply(429, [("retry-after-ms", "1000")], "slow down"))
+        testing.Script.queue(testing.reply(503, [("retry-after", "2")], ""))
+        testing.Script.queue(testing.reply(200, [], "ok"))
+        assert fetch(RetryPolicy { retries: 2 }) == "ok"
+        assert std.sys.Clock.TestControl.reading() == 3_000_000_000
+        assert SeenStatuses.all() == [429, 503, 200]
+        assert http.ClientStubCtrl.open_body_count() == 0
+        assert testing.sent_bodies() == ["[{}]", "[{}]", "[{}]"]
+    }
+}
+
+test "backs off from half a second when the provider names no delay" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), testing.Script.InMemory, testing.ScriptedClient,
+        WireHooks.Silent, std.sys.Clock.Test, testing.InstantPause, std.sys.Random.Fixed,
+    } {
+        testing.Script.queue(.Err { kind: .Transport { detail: "reset" } })
+        testing.Script.queue(testing.reply(500, [], ""))
+        testing.Script.queue(testing.reply(200, [], "ok"))
+        assert fetch(RetryPolicy { retries: 2 }) == "ok"
+        let waited = std.sys.Clock.TestControl.reading() / 1_000_000
+        assert waited >= 1125 && waited <= 1500
+    }
+}
+
+test "gives up when it can't or mustn't try again" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), testing.Script.InMemory, testing.ScriptedClient,
+        RecordingHooks, std.sys.Clock.Test, testing.InstantPause, std.sys.Random.Fixed,
+    } {
+        testing.Script.queue(testing.reply(429, [("x-should-retry", "false")], "no"))
+        assert fetch(RetryPolicy { retries: 2 }) == "error: 429 no"
+        testing.Script.queue(testing.reply(400, [], ""))
+        assert fetch(RetryPolicy { retries: 2 }) == "error: 400 status code (no body)"
+        testing.Script.queue(testing.reply(429, [("retry-after", "277403")], "busy"))
+        assert fetch(RetryPolicy { retries: 1, max_delay_ms: 1000 }) == "error: Server requested 277403s retry delay (max: 1s). 429 busy"
+        testing.Script.queue(testing.reply(500, [], "boom"))
+        assert fetch(RetryPolicy {}) == "error: 500 boom"
+        assert std.sys.Clock.TestControl.reading() == 0
+        assert SeenStatuses.all() == [429, 400, 429, 500]
+    }
+}
+
+test "any delay is fine without a cap" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), testing.Script.InMemory, testing.ScriptedClient,
+        WireHooks.Silent, std.sys.Clock.Test, testing.InstantPause, std.sys.Random.Fixed,
+    } {
+        testing.Script.queue(testing.reply(429, [("retry-after", "277403")], ""))
+        testing.Script.queue(testing.reply(200, [], "ok"))
+        assert fetch(RetryPolicy { retries: 1, max_delay_ms: 0 }) == "ok"
+        assert std.sys.Clock.TestControl.reading() == 277_403_000_000_000
+    }
+}
+
+test "a cancelled request stops waiting" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), testing.Script.InMemory, testing.ScriptedClient,
+        WireHooks.Silent, std.sys.Clock.Test, testing.InstantPause, std.sys.Random.Fixed,
+    } {
+        testing.Script.queue(testing.reply(429, [("retry-after", "50")], ""))
+        testing.Script.queue(.Err { kind: .Cancelled })
+        assert fetch(RetryPolicy { retries: 1 }) == "aborted"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "long error bodies are cut by UTF-16 length" {
+    assert cut("abc", 3) == "abc"
+    assert cut("a\u{1f600}b", 2) == "a... [truncated 3 chars]"
+    assert cut("a\u{1f600}b", 3) == "a\u{1f600}... [truncated 1 chars]"
+}

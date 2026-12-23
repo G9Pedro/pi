@@ -1,0 +1,303 @@
+// The conversation model every provider, session file and tool shares. Its JSON is Pi's session format.
+namespace pi.ai
+
+/// Text a person, a tool or a model wrote.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TextBlock {
+    pub text: str,
+    /// Provider metadata that has to come back unchanged when the message is replayed.
+    @std.Json(omit_empty: true)
+    pub text_signature: Option<str> = .None,
+}
+
+/// A model's reasoning. Providers that sign it need `thinking_signature` back unchanged.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ThinkingBlock {
+    pub thinking: str,
+    @std.Json(omit_empty: true)
+    pub thinking_signature: Option<str> = .None,
+    /// The provider hid the text, and `thinking_signature` carries it encrypted.
+    @std.Json(omit_empty: true)
+    pub redacted: Option<bool> = .None,
+}
+
+/// An image, base64 encoded.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ImageBlock {
+    pub data: str,
+    pub mime_type: str,
+}
+
+/// A tool the model wants to run.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+    @std.Json(omit_empty: true)
+    pub thought_signature: Option<str> = .None,
+    /// The OpenAI Responses namespace of a dynamically loaded tool.
+    @std.Json(omit_empty: true, rename: "namespace")
+    pub tool_namespace: Option<str> = .None,
+    /// Why the model's argument text is not a JSON object. `arguments` is then empty.
+    @std.Json(omit_empty: true)
+    pub arguments_error: Option<str> = .None,
+}
+
+/// What people and tools send.
+@derive(std.Json, Eq)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum Part {
+    Text { @std.Json(flatten: true) block: TextBlock },
+    Image { @std.Json(flatten: true) block: ImageBlock },
+}
+
+/// What a model sends.
+@derive(std.Json, Eq)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum Block {
+    Text { @std.Json(flatten: true) block: TextBlock },
+    Thinking { @std.Json(flatten: true) block: ThinkingBlock },
+    ToolCall { @std.Json(flatten: true) call: ToolCall },
+}
+
+/// A message body: one string or a list of parts. Sessions keep whichever form was written.
+@derive(Eq)
+pub enum Content {
+    Text { text: str },
+    Parts { parts: Vec<Part> },
+}
+
+impl std.Json for Content {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.json.put_str(mut out, mut at, text),
+            .Parts(parts) => std.Json.to_json(parts, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Content fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Content fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            .Text(std.Json.from_json_at(bytes, mut at, depth)?)
+        } else {
+            .Parts(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> Content fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "pi.ai.Content", found: .Missing }
+    }
+}
+
+/// Dollars, by kind of token.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct CostBreakdown {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cache_read: f64 = 0.0,
+    pub cache_write: f64 = 0.0,
+    pub total: f64 = 0.0,
+    /// Whether the provider billed `total`. Otherwise it is an estimate from catalog prices.
+    @std.Json(omit_empty: true)
+    pub total_from_provider: Option<bool> = .None,
+}
+
+/// Tokens a request used.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    /// The part of `cache_write` kept for an hour. Only Anthropic reports it.
+    @std.Json(omit_empty: true, rename: "cacheWrite1h")
+    pub cache_write_1h: Option<u64> = .None,
+    /// The part of `output` spent on reasoning.
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<u64> = .None,
+    /// The part of `output` that is image tokens.
+    @std.Json(omit_empty: true)
+    pub image_output: Option<u64> = .None,
+    pub total_tokens: u64 = 0,
+    pub cost: CostBreakdown = CostBreakdown {},
+}
+
+/// Why a response ended. `Pending` means it has not.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum StopReason { Pending, Stop, Length, ToolUse, Error, Aborted, Deferred }
+
+/// Where to fetch a response the provider finishes later.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DeferredHandle {
+    pub provider: str,
+    pub model_id: str,
+    pub api: str,
+    pub id: str,
+    @std.Json(omit_empty: true)
+    pub expires_at: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub poll_after_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub data: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json, Eq)
+pub struct DiagnosticError {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    pub message: str,
+    @std.Json(omit_empty: true)
+    pub stack: Option<str> = .None,
+    /// A string or a number, as the provider sent it.
+    @std.Json(omit_empty: true)
+    pub code: Option<std.json.Value> = .None,
+}
+
+/// A failure or recovery worth keeping with the message it happened in.
+@derive(std.Json, Eq)
+pub struct Diagnostic {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub timestamp: u64,
+    @std.Json(omit_empty: true)
+    pub error: Option<DiagnosticError> = .None,
+    @std.Json(omit_empty: true)
+    pub details: Option<std.json.Value> = .None,
+}
+
+/// Instructions and tool declarations at one point in the transcript. The first one is the system
+/// prompt, and each later one changes it.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SystemMessage {
+    pub content: Content,
+    /// Named prompt sections after `content`. A later message replaces them by name, and null removes one.
+    @std.Json(omit_empty: true)
+    pub sections: Map<str, Option<str>> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub tools_added: Vec<Tool> = [],
+    @std.Json(omit_empty: true)
+    pub tools_removed: Vec<ToolReference> = [],
+    pub timestamp: u64,
+}
+
+@derive(std.Json, Eq)
+pub struct UserMessage {
+    pub content: Content,
+    pub timestamp: u64,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct AssistantMessage {
+    pub content: Vec<Block> = [],
+    pub api: str,
+    pub provider: str,
+    pub model: str,
+    /// The model that answered, when it differs from the one asked.
+    @std.Json(omit_empty: true)
+    pub response_model: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub response_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub provider_thinking_level: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub thinking_level: Option<ThinkingLevel> = .None,
+    @std.Json(omit_empty: true)
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub usage: Usage = Usage {},
+    pub stop_reason: StopReason = .Pending,
+    @std.Json(omit_empty: true)
+    pub deferred: Option<DeferredHandle> = .None,
+    @std.Json(omit_empty: true)
+    pub error_message: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub raw_stop_reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub end_turn: Option<bool> = .None,
+    /// When the request started, in Unix milliseconds.
+    pub timestamp: u64,
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64> = .None,
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum NestedStatus {
+    Ok,
+    Error,
+    /// The call was still running when the tool that made it finished.
+    Unfinished,
+}
+
+/// A call one tool made to another, for example from a codemode script.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct NestedToolCall {
+    pub id: str,
+    pub name: str,
+    /// Left out when too large. `arguments_bytes` then gives the size.
+    @std.Json(omit_empty: true)
+    pub arguments: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true)
+    pub arguments_bytes: Option<u64> = .None,
+    pub status: NestedStatus,
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None,
+}
+
+@derive(std.Json, Eq)
+pub struct NestedToolCalls {
+    pub calls: Vec<NestedToolCall> = [],
+    /// False when calls or arguments were dropped, or a call had not finished.
+    pub complete: bool = true,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ToolResultMessage {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub content: Vec<Part> = [],
+    @std.Json(omit_empty: true)
+    pub details: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true)
+    pub usage: Option<Usage> = .None,
+    @std.Json(omit_empty: true)
+    pub nested_calls: Option<NestedToolCalls> = .None,
+    pub is_error: bool = false,
+    pub timestamp: u64,
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64> = .None,
+}
+
+/// One entry of the transcript a model sees.
+@derive(std.Json, Eq)
+@std.Json(tag: "role", rename_all: "camelCase")
+pub enum Message {
+    System { @std.Json(flatten: true) message: SystemMessage },
+    User { @std.Json(flatten: true) message: UserMessage },
+    Assistant { @std.Json(flatten: true) message: AssistantMessage },
+    ToolResult { @std.Json(flatten: true) message: ToolResultMessage },
+}
+
+pub fn Message.timestamp(m: Message) -> u64 {
+    match m {
+        .System(s) => s.timestamp,
+        .User(u) => u.timestamp,
+        .Assistant(a) => a.timestamp,
+        .ToolResult(t) => t.timestamp,
+    }
+}

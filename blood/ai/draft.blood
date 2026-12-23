@@ -1,0 +1,169 @@
+// A response while it streams. Every provider decoder drives one, so blocks, deltas and tool
+// arguments behave the same whichever API answered.
+namespace pi.ai
+
+/// Why a provider's response cannot be used.
+@derive(Eq, Show)
+pub struct ProviderError {
+    pub message: str,
+    /// The HTTP status, when the provider answered with one.
+    pub status: Option<u64> = .None,
+    /// The body of that answer.
+    pub body: Option<str> = .None,
+}
+
+/// A change to the draft. `index` is the block's place in `message.content`.
+@derive(Eq)
+pub enum StreamEvent {
+    Start,
+    TextStart { index: u64 },
+    TextDelta { index: u64, delta: str },
+    TextEnd { index: u64 },
+    ThinkingStart { index: u64 },
+    ThinkingDelta { index: u64, delta: str },
+    ThinkingEnd { index: u64 },
+    ToolCallStart { index: u64 },
+    ToolCallDelta { index: u64, delta: str },
+    ToolCallEnd { index: u64 },
+}
+
+/// The argument text of a tool call that has not ended.
+priv struct OpenCall {
+    index: u64,
+    text: str = "",
+}
+
+pub struct Draft {
+    pub message: AssistantMessage,
+    priv calls: Vec<OpenCall> = [],
+}
+
+/// Now, in Unix milliseconds, which is how messages are dated.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// Ends the reply with what had arrived.
+pub fn AssistantMessage.give_up(mut m: AssistantMessage, reason: StopReason, move why: str) {
+    m.stop_reason = reason
+    m.error_message = .Some(why)
+}
+
+pub fn Draft.new(move message: AssistantMessage) -> Draft { Draft { message } }
+
+/// A draft of the reply `model` is about to give.
+pub fn Draft.reply_from(model: Model, timestamp: u64) -> Draft {
+    Draft.new(AssistantMessage {
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        timestamp,
+    })
+}
+
+/// Adds a block and returns its index.
+pub fn Draft.open(mut d: Draft, move block: Block, on_event: (StreamEvent, Draft) -> () fails E) -> u64 fails E {
+    let index = d.message.content.len()
+    let event: StreamEvent = match block {
+        .Text(_) => .TextStart(index),
+        .Thinking(_) => .ThinkingStart(index),
+        .ToolCall(_) => .ToolCallStart(index),
+    }
+    if event is .ToolCallStart(_) { d.calls.push(OpenCall { index }) }
+    d.message.content.push(move block)
+    on_event(event, d)?
+    index
+}
+
+/// Appends to the text block at `index`. Any other kind of block is left alone.
+pub fn Draft.push_text(mut d: Draft, index: u64, move delta: str, on_event: (StreamEvent, Draft) -> () fails E) fails E {
+    if !(d.message.content[index] is .Text(_)) { return }
+    d.message.content[index].append(delta)
+    on_event(.TextDelta { index, delta }, d)?
+}
+
+/// Appends to the reasoning at `index`. Any other kind of block is left alone.
+pub fn Draft.push_thinking(mut d: Draft, index: u64, move delta: str, on_event: (StreamEvent, Draft) -> () fails E) fails E {
+    if !(d.message.content[index] is .Thinking(_)) { return }
+    d.message.content[index].append(delta)
+    on_event(.ThinkingDelta { index, delta }, d)?
+}
+
+/// Appends to the signature of the reasoning at `index`. Consumers have no use for the pieces.
+pub fn Draft.push_signature(mut d: Draft, index: u64, piece: str) {
+    d.message.content[index] = match std.mem.replace(mut d.message.content[index], .Text(TextBlock { text: "" })) {
+        .Thinking(block) => {
+            let signature = block.thinking_signature ?? ""
+            signature.push(piece)
+            block.thinking_signature = .Some(signature)
+            .Thinking(move block)
+        }
+        .Text(block) => .Text(move block),
+        .ToolCall(call) => .ToolCall(move call),
+    }
+}
+
+/// Appends to the argument text of the open call at `index`.
+pub fn Draft.push_arguments(mut d: Draft, index: u64, move delta: str, on_event: (StreamEvent, Draft) -> () fails E) fails E {
+    let .Some(slot) = d.open_call(index) else { return }
+    d.calls[slot].text.push(delta)
+    on_event(.ToolCallDelta { index, delta }, d)?
+}
+
+/// Ends the block at `index`. A tool call's arguments are read here, once and strictly.
+pub fn Draft.close(mut d: Draft, index: u64, on_event: (StreamEvent, Draft) -> () fails E) fails E {
+    let event: StreamEvent = match d.message.content[index] {
+        .Text(_) => .TextEnd(index),
+        .Thinking(_) => .ThinkingEnd(index),
+        .ToolCall(_) => .ToolCallEnd(index),
+    }
+    if event is .ToolCallEnd(_) {
+        let .Some(slot) = d.open_call(index) else { return }
+        let call = d.calls.swap_remove(slot) catch { NotFound {} => return }
+        d.message.content[index].set_arguments(Arguments.parse(call.text))
+    }
+    on_event(event, d)?
+}
+
+/// The arguments of the call at `index`, as far as they have arrived.
+pub fn Draft.arguments(d: Draft, index: u64) -> std.json.Value {
+    if d.open_call(index) is .Some(slot) && !d.calls[slot].text.is_empty() {
+        if parse_partial(d.calls[slot].text) is .Some(v) && v.is_object() { return v.clone() }
+        return std.json.object().finish()
+    }
+    if d.message.content[index] is .ToolCall(call) { call.arguments.clone() } else { .Null }
+}
+
+priv fn Draft.open_call(d: Draft, index: u64) -> Option<u64> {
+    for i in 0..d.calls.len() {
+        if d.calls[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+/// Appends to a block's text or reasoning in place.
+priv fn Block.append(mut b: Block, piece: str) {
+    b = match move b {
+        .Text(block) => {
+            block.text.push(piece)
+            .Text(move block)
+        }
+        .Thinking(block) => {
+            block.thinking.push(piece)
+            .Thinking(move block)
+        }
+        .ToolCall(call) => .ToolCall(move call),
+    }
+}
+
+priv fn Block.set_arguments(mut b: Block, move arguments: Arguments) {
+    b = match move b {
+        .ToolCall(call) => {
+            call.arguments = std.mem.replace(mut arguments.value, .Null)
+            call.arguments_error = std.mem.take(mut arguments.error)
+            .ToolCall(move call)
+        }
+        .Text(block) => .Text(move block),
+        .Thinking(block) => .Thinking(move block),
+    }
+}

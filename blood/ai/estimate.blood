@@ -1,0 +1,100 @@
+// How much of the context window a conversation takes, without asking the provider.
+namespace pi.ai
+
+/// What an image counts for, in characters.
+const IMAGE_CHARS: u64 = 4800;
+
+/// An estimate of the tokens a request will take.
+@derive(Eq, Copy)
+pub struct ContextEstimate {
+    pub tokens: u64,
+    /// The part the provider reported with its latest usable reply.
+    pub reported: u64 = 0,
+    /// The estimate for everything after that reply.
+    pub trailing: u64,
+    /// The message the report came with.
+    pub reported_at: Option<u64> = .None,
+}
+
+/// The size of the context after the request.
+pub fn Usage.context_tokens(u: Usage) -> u64 {
+    if u.total_tokens > 0 { u.total_tokens } else { u.input + u.output + u.cache_read + u.cache_write }
+}
+
+/// Characters to tokens, at three and a half characters each, rounded up.
+priv fn tokens_for(chars: u64) -> u64 { (chars * 2 + 6) / 7 }
+
+pub fn estimate_text(text: str) -> u64 { tokens_for(utf16_len(text)) }
+
+pub fn estimate_parts(parts: [Part]) -> u64 {
+    let chars: u64 = 0
+    for part in parts {
+        chars += match part {
+            .Text(block) => utf16_len(block.text),
+            .Image(_) => IMAGE_CHARS,
+        }
+    }
+    tokens_for(chars)
+}
+
+pub fn Content.estimate(c: Content) -> u64 {
+    match c {
+        .Text(text) => estimate_text(text),
+        .Parts(parts) => estimate_parts(parts),
+    }
+}
+
+pub fn Message.estimate(m: Message) -> u64 {
+    match m {
+        .System(s) => {
+            let tokens = estimate_text(s.text())
+            if !s.tools_added.is_empty() { tokens += estimate_text(std.json.encode(s.tools_added)) }
+            if !s.tools_removed.is_empty() { tokens += estimate_text(std.json.encode(s.tools_removed)) }
+            tokens
+        }
+        .User(u) => u.content.estimate(),
+        .ToolResult(r) => estimate_parts(r.content),
+        .Assistant(a) => {
+            let chars: u64 = 0
+            for block in a.content {
+                chars += match block {
+                    .Text(text) => utf16_len(text.text),
+                    .Thinking(thinking) => utf16_len(thinking.thinking),
+                    .ToolCall(call) => utf16_len(call.name) + utf16_len(call.arguments.encode()),
+                }
+            }
+            tokens_for(chars)
+        }
+    }
+}
+
+/// Starts from the latest usage a provider reported and estimates only what came after it.
+pub fn estimate_context(messages: [Message]) -> ContextEstimate {
+    let last = last_reported(messages)
+    let reported: u64 = if last is .Some(found) { found.1 } else { 0 }
+    let first: u64 = if last is .Some(found) { found.0 + 1 } else { 0 }
+    let trailing: u64 = 0
+    for i in first..messages.len() { trailing += messages[i].estimate() }
+    ContextEstimate {
+        tokens: reported + trailing,
+        reported,
+        trailing,
+        reported_at: if last is .Some(found) { .Some(found.0) } else { .None },
+    }
+}
+
+/// The last reply whose usage still describes the messages before it, and its token count. A
+/// message put in front of a reply later, such as a compaction summary, makes its usage stale.
+priv fn last_reported(messages: [Message]) -> Option<(u64, u64)> {
+    let newest: u64 = 0
+    let found: Option<(u64, u64)> = .None
+    for i in 0..messages.len() {
+        if messages[i] is .Assistant(a) {
+            let tokens = a.usage.context_tokens()
+            let finished = !(a.stop_reason is .Aborted | .Error)
+            if a.timestamp >= newest && finished && tokens > 0 { found = .Some((i, tokens)) }
+        }
+        newest = std.num.max(newest, messages[i].timestamp())
+    }
+    found
+}

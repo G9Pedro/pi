@@ -1,0 +1,373 @@
+// Turns an Anthropic Messages event stream into a draft reply.
+namespace pi.ai.anthropic
+
+const REDACTED: str = "[Reasoning redacted]"
+
+const MESSAGE_EVENTS: [str; 6] = [
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+]
+
+// What the wire carries. Every field may be missing or null, because gateways leave some out.
+
+@derive(std.Json)
+priv struct WireCacheCreation { ephemeral_1h_input_tokens: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct WireOutputDetails { thinking_tokens: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct WireUsage {
+    input_tokens: Option<u64> = .None,
+    output_tokens: Option<u64> = .None,
+    cache_read_input_tokens: Option<u64> = .None,
+    cache_creation_input_tokens: Option<u64> = .None,
+    cache_creation: Option<WireCacheCreation> = .None,
+    output_tokens_details: Option<WireOutputDetails> = .None,
+    @std.Json(flatten: true)
+    bill: pi.ai.OpenRouterBill,
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    id: Option<str> = .None,
+    model: Option<str> = .None,
+    usage: Option<WireUsage> = .None,
+    input_transformations: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct WireBlock {
+    @std.Json(rename: "type")
+    kind: str = "",
+    text: Option<str> = .None,
+    thinking: Option<str> = .None,
+    signature: Option<str> = .None,
+    data: Option<str> = .None,
+    id: Option<str> = .None,
+    name: Option<str> = .None,
+    input: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct WireStopDetails { explanation: Option<str> = .None }
+
+@derive(std.Json)
+priv struct WireDelta {
+    @std.Json(rename: "type")
+    kind: Option<str> = .None,
+    text: Option<str> = .None,
+    thinking: Option<str> = .None,
+    partial_json: Option<str> = .None,
+    signature: Option<str> = .None,
+    stop_reason: Option<str> = .None,
+    stop_details: Option<WireStopDetails> = .None,
+}
+
+@derive(std.Json)
+priv struct WireEvent {
+    @std.Json(rename: "type")
+    kind: str = "",
+    index: u64 = 0,
+    message: Option<WireMessage> = .None,
+    content_block: Option<WireBlock> = .None,
+    delta: Option<WireDelta> = .None,
+    usage: Option<WireUsage> = .None,
+    input_transformations: Option<std.json.Value> = .None,
+}
+
+/// A block the provider has started: its number on the wire and its place in the draft.
+@derive(Copy)
+priv struct OpenBlock { wire: u64, index: u64 }
+
+/// The reply so far, apart from the bytes that carry it.
+priv struct Reply {
+    model: pi.ai.Model,
+    /// Prices the usage. A fallback model has its own.
+    cost: pi.ai.ModelCost,
+    draft: pi.ai.Draft,
+    open: Vec<OpenBlock> = [],
+    /// What Anthropic changed in the request before the model read it.
+    transformations: Option<std.json.Value> = .None,
+    started: bool = false,
+    stopped: bool = false,
+}
+
+/// Decodes one streamed response, fed as its bytes arrive.
+pub struct Decoder {
+    priv sse: pi.ai.SseDecoder,
+    priv reply: Reply,
+}
+
+pub fn Decoder.new(move model: pi.ai.Model, timestamp: u64) -> Decoder {
+    let draft = pi.ai.Draft.reply_from(model, timestamp)
+    let cost = model.cost.clone()
+    Decoder { sse: pi.ai.SseDecoder.new(), reply: Reply { model, cost, draft } }
+}
+
+/// Takes the next bytes and reports every change they make.
+pub fn Decoder.push(
+    mut d: Decoder,
+    chunk: [u8],
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    d.reply.read(mut d.sse, chunk, on_event)?
+}
+
+/// Ends the stream. The reply is complete only when the provider said why it stopped. `now` dates
+/// the diagnostics, in Unix milliseconds.
+pub fn Decoder.finish(
+    mut d: Decoder,
+    now: u64,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    d.reply.read_rest(mut d.sse, on_event)?
+    if d.reply.started && !d.reply.stopped {
+        fail pi.ai.ProviderError { message: "Anthropic stream ended before message_stop" }
+    }
+    let message: view pi.ai.AssistantMessage = d.reply.draft.message
+    if message.stop_reason is .Pending {
+        fail pi.ai.ProviderError { message: "Anthropic stream ended without a stop reason" }
+    }
+    if message.stop_reason is .Error {
+        fail pi.ai.ProviderError { message: message.error_message.clone() ?? "An unknown error occurred" }
+    }
+    if d.reply.transformations is .Some(list) && list.len() > 0 {
+        let details = std.json.object()
+        details.push("transformations", list)
+        d.reply.draft.message.diagnostics.push(pi.ai.Diagnostic {
+            kind: "anthropic_input_transformations",
+            timestamp: now,
+            details: .Some(details.finish()),
+        })
+    }
+}
+
+/// The reply as far as it has arrived.
+pub fn Decoder.draft(d: Decoder) -> view pi.ai.Draft { d.reply.draft }
+
+pub fn Decoder.into_message(move d: Decoder) -> pi.ai.AssistantMessage { d.reply.draft.message }
+
+// The frames and the reply come in as separate arguments, so a frame can be read while the reply grows.
+
+priv fn Reply.read(
+    mut r: Reply,
+    mut sse: pi.ai.SseDecoder,
+    chunk: [u8],
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    sse.push(chunk) { frame => r.take(frame, on_event)? }?
+}
+
+priv fn Reply.read_rest(
+    mut r: Reply,
+    mut sse: pi.ai.SseDecoder,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    sse.finish() { frame => r.take(frame, on_event)? }?
+}
+
+priv fn Reply.take(
+    mut r: Reply,
+    frame: pi.ai.SseEvent,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    if std.bytes.eq(frame.name, "error") {
+        fail pi.ai.ProviderError { message: std.text.from_utf8_lossy(frame.data) }
+    }
+    if !is_message_event(frame.name) { return }
+    let event = read_event(frame)?
+    match event.kind {
+        "message_start" => r.start(event)
+        "content_block_start" => r.open_block(move event, on_event)?
+        "content_block_delta" => r.grow_block(move event, on_event)?
+        "content_block_stop" => r.close_block(event.index, on_event)?
+        "message_delta" => r.settle(event)?
+        "message_stop" => r.stopped = true
+        _ => {}
+    }
+}
+
+priv fn is_message_event(name: [u8]) -> bool {
+    for known in MESSAGE_EVENTS {
+        if std.bytes.eq(name, known) { return true }
+    }
+    false
+}
+
+priv fn read_event(frame: pi.ai.SseEvent) -> WireEvent fails { pi.ai.ProviderError } {
+    try {
+        pi.ai.decode_repaired<WireEvent>(frame.data)?
+    } catch {
+        e => {
+            let name = std.text.from_utf8_lossy(frame.name)
+            let data = std.text.from_utf8_lossy(frame.data)
+            let raw = std.text.from_utf8_lossy(frame.raw).replace("\n", "\\n")
+            let why = e.format_in(frame.data)
+            fail pi.ai.ProviderError { message: "Could not parse Anthropic SSE event $name: $why; data=$data; raw=$raw" }
+        }
+    }
+}
+
+priv fn Reply.start(mut r: Reply, event: WireEvent) {
+    r.started = true
+    let .Some(message) = event.message else { return }
+    r.draft.message.response_id = message.id.clone()
+    if message.model is .Some(answered) && answered != r.model.id {
+        r.draft.message.response_model = .Some(answered.clone())
+        if fallback_cost(r.model, answered) is .Some(cost) { r.cost = cost }
+    }
+    // Counted now, so a reply that is cut short still has its input tokens.
+    r.draft.message.usage = pi.ai.Usage { cache_write_1h: .Some(0) }
+    if message.usage is .Some(usage) { r.count(usage) }
+    r.price()
+    r.note_transformations(message.input_transformations)
+}
+
+/// Keeps the latest list. The serving model's own replaces the one sent at the start.
+priv fn Reply.note_transformations(mut r: Reply, list: Option<std.json.Value>) {
+    if list is .Some(v) && v.is_array() { r.transformations = .Some(v.clone()) }
+}
+
+/// What the catalog says a fallback model costs, when the model allows it.
+priv fn fallback_cost(model: pi.ai.Model, answered: str) -> Option<pi.ai.ModelCost> {
+    let .Some(compat) = model.compat else { return .None }
+    let .Some(allowed) = compat.get_view("allowedFallbackModels") else { return .None }
+    for i in 0..allowed.len() {
+        let .Some(entry) = allowed.at_view(i) else { continue }
+        if !has_text(entry, "provider", model.provider) || !has_text(entry, "model", answered) { continue }
+        let .Some(cost) = entry.get_view("cost") else { return .None }
+        return (try std.json.decode<pi.ai.ModelCost>(cost.encode())).ok()
+    }
+    .None
+}
+
+priv fn has_text(v: std.json.Value, key: str, text: str) -> bool {
+    if v.get_view(key) is .Some(field) && field.as_str_view() is .Some(s) { s == text } else { false }
+}
+
+/// Takes the counts that are present. Proxies leave some out of later events.
+priv fn Reply.count(mut r: Reply, usage: WireUsage) {
+    if usage.input_tokens is .Some(n) { r.draft.message.usage.input = n }
+    if usage.output_tokens is .Some(n) { r.draft.message.usage.output = n }
+    if usage.cache_read_input_tokens is .Some(n) { r.draft.message.usage.cache_read = n }
+    if usage.cache_creation_input_tokens is .Some(n) { r.draft.message.usage.cache_write = n }
+    if usage.cache_creation is .Some(c) && c.ephemeral_1h_input_tokens is .Some(n) {
+        r.draft.message.usage.cache_write_1h = .Some(n)
+    }
+    if usage.output_tokens_details is .Some(o) && o.thinking_tokens is .Some(n) {
+        r.draft.message.usage.reasoning = .Some(n)
+    }
+}
+
+/// Anthropic sends no total, so it is the sum of the parts.
+priv fn Reply.price(mut r: Reply) {
+    let u = r.draft.message.usage
+    u.total_tokens = u.input + u.output + u.cache_read + u.cache_write
+    u.cost = r.cost.price(u)
+    r.draft.message.usage = u
+}
+
+priv fn Reply.open_block(
+    mut r: Reply,
+    move event: WireEvent,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails { pi.ai.ProviderError, E } {
+    let .Some(wire) = move event.content_block else { return }
+    let block: pi.ai.Block = match wire.kind {
+        "text" => .Text(pi.ai.TextBlock { text: wire.text ?? "" }),
+        "thinking" => .Thinking(pi.ai.ThinkingBlock {
+            thinking: wire.thinking ?? "",
+            thinking_signature: .Some(wire.signature ?? ""),
+        }),
+        "redacted_thinking" => .Thinking(pi.ai.ThinkingBlock {
+            thinking: REDACTED,
+            thinking_signature: wire.data,
+            redacted: .Some(true),
+        }),
+        "tool_use" => .ToolCall(pi.ai.ToolCall {
+            id: wire.id ?? "",
+            name: wire.name ?? "",
+            arguments: wire.input ?? std.json.object().finish(),
+        }),
+        "fallback" if !r.draft.message.content.is_empty() => {
+            fail pi.ai.ProviderError { message: "Anthropic performed an unsupported mid-output model fallback" }
+        }
+        _ => return,
+    }
+    let index = r.draft.open(move block, on_event)?
+    r.open.push(OpenBlock { wire: event.index, index })
+}
+
+/// The open block the wire calls `wire`, as a position in `r.open`.
+priv fn Reply.find_open(r: Reply, wire: u64) -> Option<u64> {
+    for i in 0..r.open.len() {
+        if r.open[i].wire == wire { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Reply.grow_block(
+    mut r: Reply,
+    move event: WireEvent,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails E {
+    let .Some(at) = r.find_open(event.index) else { return }
+    let .Some(delta) = move event.delta else { return }
+    let index = r.open[at].index
+    match delta.kind ?? "" {
+        "text_delta" => r.draft.push_text(index, delta.text ?? "", on_event)?
+        "thinking_delta" => r.draft.push_thinking(index, delta.thinking ?? "", on_event)?
+        "input_json_delta" => r.draft.push_arguments(index, delta.partial_json ?? "", on_event)?
+        "signature_delta" => r.draft.push_signature(index, delta.signature ?? "")
+        _ => {}
+    }
+}
+
+priv fn Reply.close_block(
+    mut r: Reply,
+    wire: u64,
+    on_event: (pi.ai.StreamEvent, pi.ai.Draft) -> () fails E,
+) fails E {
+    let .Some(at) = r.find_open(wire) else { return }
+    let block = r.open.swap_remove(at) catch { NotFound {} => return }
+    r.draft.close(block.index, on_event)?
+}
+
+/// Takes the stop reason and the final counts.
+priv fn Reply.settle(mut r: Reply, event: WireEvent) fails { pi.ai.ProviderError } {
+    if event.delta is .Some(delta) && delta.stop_reason is .Some(reason) && !reason.is_empty() {
+        r.draft.message.raw_stop_reason = .Some(reason.clone())
+        let explanation: Option<str> = if delta.stop_details is .Some(details) { details.explanation.clone() } else { .None }
+        let (stop, problem) = stop_reason(reason, move explanation)?
+        r.draft.message.stop_reason = stop
+        if problem.is_some() { r.draft.message.error_message = problem }
+    }
+    r.note_transformations(event.input_transformations)
+    if event.usage is .Some(usage) { r.count(usage) }
+    r.price()
+    if r.model.is_openrouter() && event.usage is .Some(usage) && usage.bill.total() is .Some(total) {
+        r.draft.message.usage.cost.total = total
+        r.draft.message.usage.cost.total_from_provider = .Some(true)
+    }
+}
+
+/// Pi's word for an Anthropic stop reason, and what to tell the user when it is an error.
+priv fn stop_reason(reason: str, move explanation: Option<str>) -> (pi.ai.StopReason, Option<str>) fails { pi.ai.ProviderError } {
+    match reason {
+        "end_turn" | "pause_turn" | "stop_sequence" => (.Stop, .None),
+        "max_tokens" => (.Length, .None),
+        "tool_use" => (.ToolUse, .None),
+        "refusal" if explanation is .Some(why) && !why.is_empty() => (.Error, explanation),
+        "refusal" => (.Error, .Some("The model refused to complete the request")),
+        "sensitive" => (.Error, .Some("Provider stopped with: sensitive")),
+        "schema_enforcement_failed" => {
+            (.Error, .Some("Claude's output did not match a strict schema ($reason); the request can be sent again"))
+        }
+        _ => fail pi.ai.ProviderError { message: "Unhandled stop reason: $reason" },
+    }
+}

@@ -1,0 +1,212 @@
+// The conversation as providers receive it. System messages carry the prompt and the tools, and
+// replaying them in order gives the current state.
+namespace pi.ai
+
+/// A request as callers write it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Context {
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<str> = .None,
+    pub messages: Vec<Message> = [],
+    @std.Json(omit_empty: true)
+    pub tools: Vec<Tool> = [],
+}
+
+/// A message list whose prompt and tools live in its system messages.
+@derive(Eq)
+pub struct Transcript {
+    pub messages: Vec<Message> = [],
+}
+
+/// Which tool changes an API can express after the first request.
+@derive(Eq, Copy)
+pub enum ToolSupport {
+    /// Only the request's own tool list exists.
+    Fixed,
+    /// A later message can add tools, but not remove or redefine them.
+    Additions,
+    /// Every message declares its own tools, and a later declaration replaces an earlier one.
+    Changes,
+}
+
+/// Tools split between the request's own list and the messages.
+pub struct PlacedTools {
+    pub request: Vec<Tool>,
+    /// How many leading system messages `request` already covers. Later ones carry their own changes.
+    pub folded: u64,
+}
+
+@derive(Eq)
+pub struct ToolChanges {
+    pub added: Vec<Tool> = [],
+    pub removed: Vec<ToolReference> = [],
+}
+
+/// Folds the prompt and the tools into a leading system message.
+pub fn Context.into_transcript(move c: Context) -> Transcript {
+    let prompt = c.system_prompt ?? ""
+    if prompt.is_empty() && c.tools.is_empty() { return Transcript { messages: c.messages } }
+    let messages: Vec<Message> = [.System(SystemMessage {
+        content: .Text(prompt),
+        tools_added: c.tools,
+        timestamp: 0,
+    })]
+    for m in move c.messages { messages.push(move m) }
+    Transcript { messages }
+}
+
+/// The leading system message, if there is one.
+pub fn Transcript.initial(t: Transcript) -> Option<view SystemMessage> {
+    if t.messages.get_view(0) is .Some(first) && first is .System(s) { .Some(s) } else { .None }
+}
+
+/// The tools in effect after every change so far.
+pub fn Transcript.tools(t: Transcript) -> Vec<Tool> { tools_after(t.messages, std.u64.MAX) }
+
+/// The tools in effect after the first `count` system messages.
+priv fn tools_after(messages: [Message], count: u64) -> Vec<Tool> {
+    let tools: std.OrderedMap<str, Tool> = std.OrderedMap.new()
+    let seen: u64 = 0
+    for m in messages {
+        if !(m is .System(_)) { continue }
+        if seen == count { break }
+        seen += 1
+        if m is .System(s) {
+            for gone in s.tools_removed { let _ = tools.remove(gone.name) }
+            for tool in s.tools_added { tools.insert(tool.name.clone(), tool.clone()) }
+        }
+    }
+    let out: Vec<Tool> = []
+    tools.for_each() { _, tool => out.push(tool.clone()) }
+    out
+}
+
+/// Every system message replayed into one: later content is appended, sections are replaced by
+/// name, and the tools are the current ones.
+pub fn Transcript.system(t: Transcript) -> Option<SystemMessage> {
+    let paragraphs: Vec<str> = []
+    let sections: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let timestamp: Option<u64> = .None
+    for m in t.messages {
+        let .System(s) = m else { continue }
+        if timestamp.is_none() { timestamp = .Some(s.timestamp) }
+        add_paragraph(mut paragraphs, s.content.text())
+        s.sections.for_each() { name, text =>
+            match text {
+                .Some(body) => sections.insert(name.clone(), body.clone()),
+                .None => { let _ = sections.remove(name) }
+            }
+        }
+    }
+    let .Some(started) = timestamp else { return .None }
+    let current: Map<str, Option<str>> = Map.new()
+    sections.for_each() { name, body => current.insert(name.clone(), .Some(body.clone())) }
+    .Some(SystemMessage {
+        content: .Text(std.text.join(paragraphs, "\n\n")),
+        sections: current,
+        tools_added: t.tools(),
+        timestamp: started,
+    })
+}
+
+/// The current system prompt.
+pub fn Transcript.system_prompt(t: Transcript) -> str {
+    if t.system() is .Some(s) { s.text() } else { "" }
+}
+
+/// A copy for an API. One that accepts system messages in the middle of a conversation keeps
+/// them; for the others they are replayed into the leading one.
+pub fn Transcript.resolve(t: Transcript, keeps_updates: bool) -> Transcript {
+    if keeps_updates { return Transcript { messages: t.messages.clone() } }
+    let messages: Vec<Message> = []
+    if t.system() is .Some(s) { messages.push(.System(s.clone())) }
+    for m in t.messages {
+        if !(m is .System(_)) { messages.push(m.clone()) }
+    }
+    Transcript { messages }
+}
+
+/// What changed between two complete tool lists. A redefined tool is removed and added.
+pub fn ToolChanges.between(before: [Tool], after: [Tool]) -> ToolChanges {
+    let changes = ToolChanges {}
+    for tool in after {
+        if !declares(before, tool) { changes.added.push(tool.clone()) }
+    }
+    for tool in before {
+        if !declares(after, tool) { changes.removed.push(ToolReference { name: tool.name.clone() }) }
+    }
+    changes
+}
+
+/// Whether the last tool named like `tool` in `tools` has the same declaration.
+priv fn declares(tools: [Tool], tool: Tool) -> bool {
+    let same = false
+    for other in tools {
+        if other.name == tool.name { same = other == tool }
+    }
+    same
+}
+
+/// Every tool ever declared, in the order it first appeared, with its latest definition.
+pub fn Transcript.declared_tools(t: Transcript) -> Vec<Tool> {
+    let tools: Vec<Tool> = []
+    let places: Map<str, u64> = Map.new()
+    for m in t.messages {
+        let .System(s) = m else { continue }
+        for tool in s.tools_added {
+            if places.lookup(tool.name) is .Some(i) {
+                tools[i] = tool.clone()
+            } else {
+                places.insert(tool.name.clone(), tools.len())
+                tools.push(tool.clone())
+            }
+        }
+    }
+    tools
+}
+
+/// Splits the tools between the request and the messages, for an API with `support`.
+///
+/// With `.Additions` a removal or a redefinition can't be sent in place, so the request's list
+/// becomes the state after the last one. Later additions stay where they are, which costs the
+/// cached prefix once per removal and not on every addition.
+pub fn Transcript.place_tools(t: Transcript, support: ToolSupport) -> PlacedTools {
+    match support {
+        .Fixed => PlacedTools { request: t.tools(), folded: t.system_count() },
+        .Changes => PlacedTools { request: [], folded: 0 },
+        .Additions => {
+            let lead: u64 = if t.initial().is_some() { 1 } else { 0 }
+            let folded = std.num.max(lead, t.replaced_through())
+            PlacedTools { request: tools_after(t.messages, folded), folded }
+        }
+    }
+}
+
+priv fn Transcript.system_count(t: Transcript) -> u64 {
+    let count: u64 = 0
+    for m in t.messages {
+        if m is .System(_) { count += 1 }
+    }
+    count
+}
+
+/// How many system messages there are up to the last one that removes or redeclares a tool. A name
+/// declared before counts even after its removal, because some models ignore a tool that comes back.
+priv fn Transcript.replaced_through(t: Transcript) -> u64 {
+    let declared: Set<str> = Set.new()
+    let through: u64 = 0
+    let at: u64 = 0
+    for m in t.messages {
+        let .System(s) = m else { continue }
+        at += 1
+        if !s.tools_removed.is_empty() { through = at }
+        for tool in s.tools_added {
+            if !declared.insert(tool.name.clone()) { through = at }
+        }
+    }
+    through
+}
+
+/// Whether some tool was removed or redeclared, which an API with `.Additions` can't replay.
+pub fn Transcript.replaces_tools(t: Transcript) -> bool { t.replaced_through() > 0 }

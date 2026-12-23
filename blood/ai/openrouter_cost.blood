@@ -1,0 +1,43 @@
+// What OpenRouter says it billed, which replaces the estimate from catalog prices.
+namespace pi.ai
+
+/// The billing fields OpenRouter adds to a response's `usage`. Other services use the same names
+/// for other things, so nothing is assumed about their types.
+@derive(std.Json)
+pub struct OpenRouterBill {
+    pub cost: Option<std.json.Value> = .None,
+    /// Whether the user's own provider account paid for the inference.
+    pub is_byok: Option<std.json.Value> = .None,
+    pub cost_details: Option<std.json.Value> = .None,
+}
+
+/// OpenRouter by provider id, which survives a changed base URL, or by host, which covers its
+/// regional endpoints.
+pub fn Model.is_openrouter(m: Model) -> bool { m.provider == "openrouter" || m.base_url.contains("openrouter.ai") }
+
+/// The whole cost of the request in dollars, when the accounting is complete.
+pub fn OpenRouterBill.total(bill: OpenRouterBill) -> Option<f64> {
+    let .Some(cost) = bill.cost else { return .None }
+    let .Some(charged) = dollars(cost) else { return .None }
+    let .Some(byok) = bill.is_byok else { return .None }
+    let .Some(own_key) = byok.as_bool() else { return .None }
+    if !own_key { return .Some(charged) }
+    let .Some(details) = bill.cost_details else { return .None }
+    let .Some(upstream) = upstream_dollars(details) else { return .None }
+    .Some(charged + upstream)
+}
+
+priv fn upstream_dollars(details: std.json.Value) -> Option<f64> {
+    let .Some(cost) = details.get_view("upstream_inference_cost") else { return .None }
+    if !cost.is_null() { return dollars(cost) }
+    let .Some(prompt) = details.get_view("upstream_inference_prompt_cost") else { return .None }
+    let .Some(completions) = details.get_view("upstream_inference_completions_cost") else { return .None }
+    let .Some(prompt) = dollars(prompt) else { return .None }
+    let .Some(completions) = dollars(completions) else { return .None }
+    .Some(prompt + completions)
+}
+
+priv fn dollars(v: std.json.Value) -> Option<f64> {
+    let .Some(n) = v.as_f64() else { return .None }
+    if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None }
+}

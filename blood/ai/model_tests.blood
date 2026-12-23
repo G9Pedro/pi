@@ -1,0 +1,29 @@
+namespace pi.ai
+
+priv fn model(levels: str) -> Model fails { std.json.Bad } {
+    std.json.decode("{\"id\":\"m\",\"name\":\"M\",\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":true,\"thinkingLevelMap\":$levels,\"input\":[\"text\"],\"cost\":{\"input\":3,\"output\":15,\"cacheRead\":0.3,\"cacheWrite\":3.75,\"tiers\":[{\"inputTokensAbove\":200000,\"input\":6,\"output\":22.5,\"cacheRead\":0.6,\"cacheWrite\":7.5}]},\"contextWindow\":200000,\"maxTokens\":64000}")?
+}
+
+test "a long request is priced at the higher tier" {
+    let m = model("{}")?
+    let short = m.cost.price(Usage { input: 200000, output: 1000 })
+    assert short.input == 0.6 && short.output == 0.015
+    let long = m.cost.price(Usage { input: 200000, cache_read: 1, output: 1000 })
+    assert long.output == 0.0225
+}
+
+test "an hour-long cache write costs twice the input rate" {
+    let m = model("{}")?
+    let cost = m.cost.price(Usage { cache_write: 100000, cache_write_1h: .Some(40000) })
+    assert cost.cache_write == 0.465
+}
+
+test "thinking clamps up first, then down" {
+    let m = model("{\"low\":null,\"max\":\"max\"}")?
+    assert m.clamp_thinking(.Low) is .Medium
+    assert m.clamp_thinking(.XHigh) is .Max
+    let plain = model("{}")?
+    assert plain.clamp_thinking(.Max) is .High
+    plain.reasoning = false
+    assert plain.clamp_thinking(.High) is .Off
+}

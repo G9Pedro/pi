@@ -1,0 +1,49 @@
+// Fixes the string mistakes models make in JSON.
+namespace pi.ai
+
+/// Decodes `text`, and when it is malformed tries once more with its strings repaired.
+pub fn decode_repaired<T: std.Json>(text: [u8]) -> T fails { std.json.Bad } {
+    try {
+        std.json.decode_bytes<T>(text)?
+    } catch {
+        e => {
+            let repaired = repair_json(text)
+            if std.bytes.eq(repaired, text) { fail e }
+            std.json.decode_bytes<T>(repaired)?
+        }
+    }
+}
+
+/// Escapes raw control characters inside strings and doubles a backslash that starts no escape.
+pub fn repair_json(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let in_string = false
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if c == '"' {
+            in_string = !in_string
+            out.push_byte(c)
+        } else if !in_string {
+            out.push_byte(c)
+        } else if c == '\\' {
+            let len = escape_len(text, at)
+            if len == 0 { out.push_str("\\\\") } else { out.push_bytes(text[at..at + len]) }
+            at += std.num.max(len, 1)
+            continue
+        } else if c < ' ' {
+            std.json.push_escape_byte(mut out, c)
+        } else {
+            out.push_byte(c)
+        }
+        at += 1
+    }
+    out
+}
+
+/// How long the escape at `at` is, or 0 when the backslash starts none.
+priv fn escape_len(text: [u8], at: u64) -> u64 {
+    if at + 1 >= text.len() { return 0 }
+    if text[at + 1] == 'u' { return if std.json.decode_hex4(text, at + 2).is_some() { 6 } else { 0 } }
+    if std.json.is_simple_escape(text[at + 1]) { 2 } else { 0 }
+}

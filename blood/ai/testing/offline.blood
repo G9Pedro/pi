@@ -1,0 +1,82 @@
+// Lets adapter tests run against replies written in the test, with no network.
+namespace pi.ai.testing
+
+/// A model that costs nothing and lives at `provider.example`.
+pub fn model(api: str, provider: str) -> pi.ai.Model {
+    pi.ai.Model {
+        id: "test-model",
+        name: "Test Model",
+        api: api.clone(),
+        provider: provider.clone(),
+        base_url: "https://provider.example",
+        cost: pi.ai.ModelCost { rates: pi.ai.Rates {} },
+        context_window: 200_000,
+        max_tokens: 32_000,
+    }
+}
+
+/// Replies for the requests to come, one each.
+pub shareable service Script {
+    fn queue(move reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+}
+
+pub layer Script.InMemory: Script {
+    let replies: std.sync.Shared<std.sync.Mutex<Vec<http.StubReply>>> = std.sync.Shared.new_mutex([])
+
+    fn queue(move reply: http.StubReply) { replies.with_mutex() { mut all => all.push(reply) } }
+
+    fn next() -> Option<http.StubReply> {
+        replies.with_mutex() { mut all => if all.is_empty() { .None } else { (try all.remove(0)).ok() } }
+    }
+}
+
+/// Answers each request with the next reply of the script. Provide it over `http.Client.Stub`, whose
+/// `http.ClientStubCtrl.requests()` then lists what was sent.
+pub layer ScriptedClient: http.Client needs { http.Client, http.ClientStubCtrl, Script } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(Script.next())
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// A reply with these headers. A header that can't be sent is left out.
+pub fn reply(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    let sent = http.ClientHeaders.new()
+    for (name, value) in headers { sent.set(name, value) catch { _ => {} } }
+    .Ok { status, headers: sent, body: std.bytes.of_str(body) }
+}
+
+/// Server-sent events, each named after its own `type`, which must come first.
+pub fn typed_events(frames: [str]) -> str {
+    let out = ""
+    for data in frames {
+        let rest = data[9..data.len()]
+        out.push("event: ${rest[0..rest.find("\"") ?? 0]}\ndata: $data\n\n")
+    }
+    out
+}
+
+/// JSON bodies of the requests sent so far.
+pub fn sent_bodies() -> Vec<str> needs { http.ClientStubCtrl } {
+    let bodies: Vec<str> = []
+    for request in http.ClientStubCtrl.requests() {
+        if request.body is .Json(data) { bodies.push(data.clone()) }
+    }
+    bodies
+}
+
+/// Waits by moving `std.sys.Clock.Test` forward.
+pub layer InstantPause: pi.ai.Pause needs { std.sys.Clock.TestControl } {
+    fn wait(ms: u64) fails { pi.ai.Aborted } { std.sys.Clock.TestControl.advance(std.time.millis(ms.to_i64())) }
+}
